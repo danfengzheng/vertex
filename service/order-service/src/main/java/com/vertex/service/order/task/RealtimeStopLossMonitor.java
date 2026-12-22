@@ -137,14 +137,10 @@ public class RealtimeStopLossMonitor {
             if (tick.since() - a.since() >= 0) {
                 worst = position.getSide() == PositionSide.SHORT ? tick.high() : tick.low();
             }
-            // 与轮询一致：盘中平仓需要启动策略冷静期
-            PositionManagementService.markMidBarClose();
             try {
                 stopLossChecker.checkStops(position, tick.price(), worst);
             } catch (Exception e) {
                 log.error("[Realtime SL] Error checking position {}: {}", position.getId(), e.getMessage(), e);
-            } finally {
-                PositionManagementService.clearMidBarCloseMark();
             }
         }
     }

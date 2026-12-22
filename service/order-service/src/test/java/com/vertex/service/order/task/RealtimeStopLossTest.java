@@ -45,6 +45,17 @@ class RealtimeStopLossTest {
     }
 
     @Test
+    void stopCloseStartsStrategyCooldownAfterClosing() {
+        Position p = position(PositionSide.SHORT, "1524.484");
+        p.setStrategyId(7L);
+        tick(BAR, "1525", "1526", "1498", 10);
+        monitor.process(List.of(p), 11);
+        org.mockito.InOrder order = inOrder(trades);
+        order.verify(trades).executeStopLossClose(p);
+        order.verify(trades).applyShortCooldown(7L);
+    }
+
+    @Test
     void spikeBetweenTwoPushesIsCaughtByBarHigh() {
         Position p = position(PositionSide.SHORT, "1524.484");
         tick(BAR, "1508.00", "1508.79", "1498.25", 10);

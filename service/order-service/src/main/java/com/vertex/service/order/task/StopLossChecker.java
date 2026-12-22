@@ -159,6 +159,8 @@ public class StopLossChecker {
         }
         try {
             tradeExecutionService.executeStopLossClose(position);
+            // 必须在平仓之后：executeStopLossClose 发现已有暂停期时会跳过 24h 熔断
+            tradeExecutionService.applyShortCooldown(position.getStrategyId());
         } finally {
             lastAttempt.put(position.getId(), System.nanoTime());
         }

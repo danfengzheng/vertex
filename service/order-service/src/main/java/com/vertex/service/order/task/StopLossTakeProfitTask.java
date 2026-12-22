@@ -107,9 +107,6 @@ public class StopLossTakeProfitTask {
         }
 
         for (Position position : openPositions) {
-            // mid-bar close 标志：本任务与 RealtimeStopLossMonitor 是实盘 mid-bar 的平仓入口，
-            // 任何触发 close 都应启动策略冷静期，和回测的 closedByStopOrTp 行为对齐。
-            PositionManagementService.markMidBarClose();
             try {
                 // 获取当前价格
                 BigDecimal currentPrice = paperTradingService.getCurrentPrice(
@@ -141,6 +138,7 @@ public class StopLossTakeProfitTask {
                                     position.getExchange(), position.getSymbol(), position.getSide(),
                                     currentPrice, position.getTakeProfit());
                             tradeExecutionService.executeClose(position);
+                            tradeExecutionService.applyShortCooldown(position.getStrategyId());
                             triggered = true;
                         }
                     }
@@ -154,9 +152,6 @@ public class StopLossTakeProfitTask {
             } catch (Exception e) {
                 log.error("[SL/TP Task] Error checking position {}: {}",
                         position.getId(), e.getMessage(), e);
-            } finally {
-                // 清理 mid-bar close 标志，避免线程池复用时标志泄露到其他任务
-                PositionManagementService.clearMidBarCloseMark();
             }
         }
     }
@@ -217,6 +212,8 @@ public class StopLossTakeProfitTask {
             log.info("[Staged TP] Last stage sweep: position={} stage {}->{} price={} trigger={}",
                     position.getId(), currentStage, nextStage, currentPrice, trigger);
             tradeExecutionService.executeClose(position);
+            // 末档扫尾相当于整个 TP 全平，和单级 TP 一样触发冷静期
+            tradeExecutionService.applyShortCooldown(position.getStrategyId());
             return true;
         }
 

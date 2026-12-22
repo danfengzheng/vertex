@@ -18,7 +18,6 @@ import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.context.ApplicationEventPublisher;
 
 import java.math.BigDecimal;
 
@@ -46,8 +45,7 @@ class TradeFeeTest {
 
     @BeforeEach
     void setUp() {
-        PositionManagementService pm = new PositionManagementService(positionMapper, orderMapper, strategies,
-                mock(ApplicationEventPublisher.class));
+        PositionManagementService pm = new PositionManagementService(positionMapper, orderMapper, strategies);
         trades = new TradeExecutionService(orderMapper, strategies, accounts, paper, pm, fees,
                 mock(BinanceTradeClient.class), futures, mock(CompositeTradeNotifier.class),
                 new TradingProperties(), mock(KLineStore.class));
