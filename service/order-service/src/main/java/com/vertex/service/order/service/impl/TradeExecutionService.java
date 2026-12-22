@@ -26,6 +26,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -1849,6 +1850,56 @@ public class TradeExecutionService {
         // 仅当策略开启止损熔断 且 仓位实际亏损时触发暂停
         if (isPositionAtLoss(position)) {
             checkAndApplyStopLossPause(position);
+        }
+    }
+
+    /**
+     * Mid-bar close 后写入"短冷静期"：复用 {@link Strategy#getTradingPausedUntil()}，
+     * 把 pause 持续到"出场 K 下一根 K 的收盘前"。
+     * <p>
+     * 由 {@link com.vertex.service.order.task.StopLossTakeProfitTask} 在每次 mid-bar 触发平仓后调用。
+     * 覆盖所有 close 类型：固定 SL / SuperTrend / 峰值回撤 / 单级 TP / 分阶段 TP 末档。
+     * </p>
+     * <p>
+     * 对齐语义：回测里 {@code closedByStopOrTp=true} 会屏蔽同根 K 的 signal 开仓。
+     * 本方法把 tradingPausedUntil 设到"出场 K 结束后一个 K 的时长"，
+     * 使 {@link #isStrategyTradingPaused} 在同根 K 的 signal 处理时返回 true，
+     * 下一根 K 收盘时自动放行。
+     * </p>
+     * <p>
+     * 并发/异步安全：直接写 DB（列级 update），不依赖 ThreadLocal / 事件 / 内存态。
+     * 和已有 24h SL 熔断取 max，不缩短更长的 pause。
+     * </p>
+     */
+    public void applyShortCooldown(Long strategyId) {
+        if (strategyId == null) return;
+        try {
+            Strategy strategy = strategyRefMapper.selectById(strategyId);
+            if (strategy == null || strategy.getInterval() == null) return;
+            long intervalMs = strategy.getInterval().getMillis();
+            if (intervalMs <= 0) return;
+
+            long now = System.currentTimeMillis();
+            long exitBarOpen = (now / intervalMs) * intervalMs;
+            // Pause 到"出场 K 下一根 K 的结束"，保证同根 K 的 signal 被屏蔽、下一根 K 收盘时放行
+            LocalDateTime cooldownUntil = Instant.ofEpochMilli(exitBarOpen + 2 * intervalMs)
+                    .atZone(ZoneOffset.UTC).toLocalDateTime();
+
+            // 和已有 tradingPausedUntil 取 max：不缩短 24h SL 熔断等更长的 pause
+            LocalDateTime existing = strategy.getTradingPausedUntil();
+            LocalDateTime target = (existing != null && existing.isAfter(cooldownUntil))
+                    ? existing : cooldownUntil;
+
+            // 列级 update，避免 updateById 覆盖并发修改的其他字段
+            strategyRefMapper.update(null,
+                    new LambdaUpdateWrapper<Strategy>()
+                            .eq(Strategy::getId, strategyId)
+                            .set(Strategy::getTradingPausedUntil, target));
+            log.info("[Cooldown] Mid-bar close cooldown strategy=[{}] interval={} until={} UTC",
+                    strategy.getName(), strategy.getInterval().getCode(), target);
+        } catch (Exception e) {
+            log.warn("[Cooldown] Failed to apply short cooldown for strategy {}: {}",
+                    strategyId, e.getMessage());
         }
     }
 
