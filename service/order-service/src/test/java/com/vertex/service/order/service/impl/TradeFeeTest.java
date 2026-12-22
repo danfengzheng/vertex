@@ -41,12 +41,17 @@ class TradeFeeTest {
     static void initMybatisPlusLambdaCache() {
         TableInfoHelper.initTableInfo(
                 new MapperBuilderAssistant(new MybatisConfiguration(), ""), Position.class);
+        TableInfoHelper.initTableInfo(
+                new MapperBuilderAssistant(new MybatisConfiguration(), ""), Order.class);
     }
 
     @BeforeEach
     void setUp() {
         PositionManagementService pm = new PositionManagementService(positionMapper, orderMapper, strategies);
         trades = new TradeExecutionService(orderMapper, strategies, accounts, paper, pm, fees,
+                new FuturesCloseService(futures, positionMapper, mock(CompositeTradeNotifier.class)) {
+                    @Override void sleep(long millis) {}
+                },
                 mock(BinanceTradeClient.class), futures, mock(CompositeTradeNotifier.class),
                 new TradingProperties(), mock(KLineStore.class));
 
@@ -108,7 +113,7 @@ class TradeFeeTest {
     @Test
     void liveFuturesCloseUsesActualCommission() {
         position.setTradeMode(ExecutionMode.LIVE);
-        when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any()))
+        when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any()))
                 .thenReturn(JSONObject.of("orderId", "99", "status", "FILLED",
                         "executedQty", "10", "avgPrice", "1400"));
         when(futures.getUserTrades("k", "s", "ETHUSDT", "99", MarketType.USDM))
@@ -119,12 +124,13 @@ class TradeFeeTest {
     }
 
     @Test
-    void reconciledCloseUsesRealAveragePriceInsteadOfMarkPrice() {
+    void reconciledCloseUsesAveragePriceFromTrades() {
         position.setTradeMode(ExecutionMode.LIVE);
-        when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any()))
+        when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any()))
                 .thenReturn(JSONObject.of("orderId", "99", "status", "NEW"));
-        when(futures.getPositionRisk(any(), any(), any(), any())).thenReturn(new JSONArray());
-        when(futures.getMarkPrice(any(), any())).thenReturn(JSONObject.of("markPrice", "1390"));
+        when(futures.findOrderByClientId(any(), any(), any(), any(), any()))
+                .thenReturn(JSONObject.of("orderId", "99", "status", "FILLED",
+                        "executedQty", "10", "avgPrice", "1390"));
         when(futures.getUserTrades(any(), any(), any(), any(), any()))
                 .thenReturn(JSONArray.of(trade("10", "7", "USDT")));
         trades.executeClose(position);
@@ -150,7 +156,7 @@ class TradeFeeTest {
         o.setStatus(OrderStatus.PENDING);
         when(orderMapper.selectById(5L)).thenReturn(o);
         when(positionMapper.selectOne(any())).thenReturn(null, position);
-        when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any()))
+        when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any()))
                 .thenReturn(JSONObject.of("orderId", "99", "status", "FILLED",
                         "executedQty", "10", "avgPrice", "1500"));
         when(futures.getUserTrades(any(), any(), any(), any(), any()))

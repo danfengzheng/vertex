@@ -111,6 +111,11 @@ public class PositionServiceImpl implements IPositionService {
         tradeExecutionService.executeClose(position);
     }
 
+    @Override
+    public boolean hasOpenPosition(Long strategyId) {
+        return !positionManagementService.findOpenPositionsByStrategy(strategyId).isEmpty();
+    }
+
     /** 单条查询时解析策略名称 */
     private String resolveStrategyName(Long strategyId) {
         if (strategyId == null) return null;

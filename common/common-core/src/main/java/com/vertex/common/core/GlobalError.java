@@ -41,6 +41,7 @@ public enum GlobalError implements ErrorCode {
     SIGNAL_STORE_ERROR(4006, "信号存储异常"),
     INDICATOR_CALC_ERROR(4007, "指标计算异常"),
     STRATEGY_KLINE_INSUFFICIENT(4008, "K线数据不足"),
+    STRATEGY_HAS_OPEN_POSITION(4015, "策略有未平仓持仓，不能修改执行模式、交易账户、交易所或交易对，请先平仓"),
     BACKTEST_INSUFFICIENT_DATA(4009, "回测数据不足，请先通过历史补全功能获取K线数据"),
 
     // 交易异常

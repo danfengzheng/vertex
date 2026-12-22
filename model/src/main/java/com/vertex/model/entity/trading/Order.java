@@ -72,8 +72,13 @@ public class Order extends BaseEntity {
     /** 市场类型 SPOT/USDM/COINM */
     private MarketType marketType;
 
-    /** 是否仅减仓（合约平仓专用，不持久化到数据库）*/
-    @TableField(exist = false)
+    /**
+     * 自定义订单号，下单前落库。下单超时等结果不明时凭此向交易所查单。
+     * null 表示该机制上线前的历史订单。
+     */
+    private String clientOrderId;
+
+    /** 是否仅减仓（合约平仓专用） */
     private boolean reduceOnly;
 
     /** 杠杆倍数（合约开仓专用，运行时从策略读取，不持久化）*/
@@ -85,13 +90,12 @@ public class Order extends BaseEntity {
     private MarginType marginType;
 
     /**
-     * 分阶段止盈目标 stage（运行时透传，不持久化）。
+     * 分阶段止盈目标 stage。
      * <p>
      * 由 {@code TradeExecutionService.executePartialClose} 在创建减仓单时写入，
      * 在 {@code PositionManagementService.updatePosition} 的减仓回调中读取，
      * 用于幂等地把持仓的 {@code takeProfitStage} 从 N-1 推进到 N。
      * </p>
      */
-    @TableField(exist = false)
     private Integer takeProfitStage;
 }

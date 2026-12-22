@@ -14,4 +14,7 @@ public interface IPositionService {
     PageResult<PositionVO> page(PositionQueryDTO query);
 
     void close(Long id);
+
+    /** 策略是否还有未平仓持仓 */
+    boolean hasOpenPosition(Long strategyId);
 }

@@ -44,6 +44,8 @@ public class BinanceFuturesClient {
     private static final String USDM_BASE = "https://fapi.binance.com";
     /** COINM 合约 Base URL */
     private static final String COINM_BASE = "https://dapi.binance.com";
+    /** 币安错误码：订单不存在 */
+    private static final int ORDER_NOT_FOUND = -2013;
 
     /** 交易对 stepSize 缓存（"USDM:BTCUSDT" → stepSize） */
     private final ConcurrentHashMap<String, BigDecimal> stepSizeCache = new ConcurrentHashMap<>();
@@ -70,6 +72,17 @@ public class BinanceFuturesClient {
     public JSONObject placeOrder(String apiKey, String apiSecret, String symbol,
                                  String side, String type, BigDecimal quantity,
                                  BigDecimal price, boolean reduceOnly, MarketType marketType) {
+        return placeOrder(apiKey, apiSecret, symbol, side, type, quantity, price, reduceOnly, marketType, null);
+    }
+
+    /**
+     * @param clientOrderId 自定义订单号；非空时市价单同时要求交易所返回最终成交结果
+     *                      （默认的 ACK 响应对已成交的市价单也只返回 NEW）
+     */
+    public JSONObject placeOrder(String apiKey, String apiSecret, String symbol,
+                                 String side, String type, BigDecimal quantity,
+                                 BigDecimal price, boolean reduceOnly, MarketType marketType,
+                                 String clientOrderId) {
         String base = baseUrl(marketType);
         String binanceSymbol = toBinanceSymbol(symbol);
         String cacheKey = marketType.name() + ":" + binanceSymbol;
@@ -123,6 +136,12 @@ public class BinanceFuturesClient {
         } else if (reduceOnly) {
             params.append("&reduceOnly=true");
         }
+        if (clientOrderId != null) {
+            params.append("&newClientOrderId=").append(clientOrderId);
+            if ("MARKET".equals(effectiveType)) {
+                params.append("&newOrderRespType=RESULT");
+            }
+        }
         params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
         params.append("&timestamp=").append(System.currentTimeMillis());
 
@@ -166,6 +185,36 @@ public class BinanceFuturesClient {
                 .build();
 
         return executeRequest(request, "cancelOrder");
+    }
+
+    /**
+     * 按自定义订单号查单。
+     *
+     * @return 订单详情；交易所明确答复订单不存在时返回 null；查询本身失败则抛异常（结果未知）
+     */
+    public JSONObject findOrderByClientId(String apiKey, String apiSecret, String symbol,
+                                          String clientOrderId, MarketType marketType) {
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&origClientOrderId=").append(clientOrderId);
+        params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
+        params.append("&timestamp=").append(System.currentTimeMillis());
+        params.append("&signature=").append(sign(params.toString(), apiSecret));
+
+        Request request = new Request.Builder()
+                .url(baseUrl(marketType) + (marketType == MarketType.USDM ? "/fapi/v1/order" : "/dapi/v1/order")
+                        + "?" + params)
+                .get()
+                .addHeader("X-MBX-APIKEY", apiKey)
+                .build();
+        try {
+            return executeRequest(accountingClient(), request, "findOrderByClientId");
+        } catch (BizException e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("[" + ORDER_NOT_FOUND + "]")) {
+                return null;
+            }
+            throw e;
+        }
     }
 
     /**

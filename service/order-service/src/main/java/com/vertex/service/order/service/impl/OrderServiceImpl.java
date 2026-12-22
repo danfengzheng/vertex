@@ -58,6 +58,11 @@ public class OrderServiceImpl implements IOrderService {
         if (order.getStatus() != OrderStatus.PENDING && order.getStatus() != OrderStatus.SUBMITTED) {
             throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
         }
+        // 已提交的合约平仓单可能已在交易所成交，这里只改本地状态会让系统再平一次
+        if (order.getStatus() == OrderStatus.SUBMITTED && order.isReduceOnly()
+                && order.getClientOrderId() != null) {
+            throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
+        }
         order.setStatus(OrderStatus.CANCELLED);
         orderMapper.updateById(order);
     }

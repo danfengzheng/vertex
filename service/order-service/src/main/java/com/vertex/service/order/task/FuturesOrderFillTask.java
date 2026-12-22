@@ -67,7 +67,7 @@ public class FuturesOrderFillTask {
         if (order.getStatus() != OrderStatus.SUBMITTED) {
             throw new IllegalArgumentException("订单状态为 " + order.getStatus() + "，仅 SUBMITTED 状态可同步");
         }
-        if (order.getExchangeOrderId() == null) {
+        if (order.getExchangeOrderId() == null && !isTrackedClose(order)) {
             throw new IllegalArgumentException("订单尚未提交到交易所，无 exchangeOrderId");
         }
         if (order.getMarketType() == null || !order.getMarketType().isFutures()) {
@@ -84,7 +84,9 @@ public class FuturesOrderFillTask {
                 .eq(Order::getStatus, OrderStatus.SUBMITTED)
                 .eq(Order::getTradeMode, ExecutionMode.LIVE)
                 .in(Order::getMarketType, MarketType.USDM, MarketType.COINM)
-                .isNotNull(Order::getExchangeOrderId)
+                .and(w -> w.isNotNull(Order::getExchangeOrderId)
+                        // 平仓单可能在拿到交易所订单号之前就超时，凭自定义订单号核实
+                        .or(c -> c.eq(Order::isReduceOnly, true).isNotNull(Order::getClientOrderId)))
                 .eq(Order::getDeleted, 0));
 
         if (orders.isEmpty()) {
@@ -102,7 +104,15 @@ public class FuturesOrderFillTask {
         }
     }
 
+    private static boolean isTrackedClose(Order order) {
+        return order.isReduceOnly() && order.getClientOrderId() != null;
+    }
+
     private void pollSingleOrder(Order order) {
+        if (isTrackedClose(order)) {
+            tradeExecutionService.reconcileCloseOrder(order);
+            return;
+        }
         String[] credentials = accountService.getDecryptedCredentials(order.getAccountId());
         String apiKey    = credentials[0];
         String apiSecret = credentials[1];
@@ -152,12 +162,15 @@ public class FuturesOrderFillTask {
         order.setStatus("FILLED".equals(binanceStatus) ? OrderStatus.FILLED : OrderStatus.PARTIALLY_FILLED);
 
         // ── 推断 reduceOnly ──────────────────────────────────────────────────────
-        // reduceOnly 未持久化到 DB，需根据是否存在对应方向的持仓来判断：
+        // 有 clientOrderId 的订单 reduceOnly 已持久化，且平仓单不会走到这里，因此一定是开仓。
+        // 历史订单没有记录，只能根据是否存在对应方向的持仓来推断：
         //   SELL + 存在 LONG 持仓 → 平多（reduceOnly=true）
         //   BUY  + 存在 SHORT 持仓 → 平空（reduceOnly=true）
         //   否则 → 开仓（reduceOnly=false）
         boolean reduceOnly = false;
-        if (order.getSide() == OrderSide.SELL) {
+        if (order.getClientOrderId() != null) {
+            reduceOnly = false;
+        } else if (order.getSide() == OrderSide.SELL) {
             reduceOnly = positionManagementService.findOpenPosition(
                     order.getStrategyId(), order.getAccountId(),
                     order.getExchange(), order.getSymbol(), PositionSide.LONG) != null;
@@ -181,8 +194,11 @@ public class FuturesOrderFillTask {
             }
         }
 
-        // 更新订单记录
-        orderMapper.updateById(order);
+        // 更新订单记录；抢占失败说明已被手动同步或其他线程入账
+        if (!tradeExecutionService.claimResult(order)) {
+            log.info("[FillPoller] Order {} already settled, skip", order.getId());
+            return;
+        }
 
         // 创建/更新持仓
         positionManagementService.updatePosition(order);

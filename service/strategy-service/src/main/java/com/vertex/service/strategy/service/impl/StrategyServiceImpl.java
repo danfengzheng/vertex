@@ -5,6 +5,7 @@ import com.alibaba.fastjson2.JSON;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.vertex.api.strategy.IStrategyService;
+import com.vertex.api.trading.IPositionService;
 import com.vertex.common.core.context.UserContext;
 import com.vertex.common.core.exception.BizException;
 import com.vertex.common.core.GlobalError;
@@ -23,6 +24,7 @@ import com.vertex.service.strategy.mapper.StrategyMapper;
 import com.vertex.service.strategy.service.StrategyDataWarmupService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -39,6 +41,8 @@ public class StrategyServiceImpl implements IStrategyService {
     private final StrategyMapper strategyMapper;
     private final List<QuoteDataSource> dataSources;
     private final StrategyDataWarmupService dataWarmupService;
+    /** 交易模块可能未启用，按需获取 */
+    private final ObjectProvider<IPositionService> positionService;
 
     @Override
     public Long create(StrategyCreateDTO dto) {
@@ -122,6 +126,8 @@ public class StrategyServiceImpl implements IStrategyService {
             strategy.setName(dto.getName());
         }
 
+        rejectIfTradingTargetChangedWithOpenPosition(strategy, dto);
+
         if (dto.getDescription() != null) strategy.setDescription(dto.getDescription());
         if (dto.getExchange() != null) strategy.setExchange(dto.getExchange());
         if (dto.getSymbol() != null) strategy.setSymbol(dto.getSymbol());
@@ -187,6 +193,24 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setEmaTrailingEnabled(dto.getEmaTrailingEnabled());
 
         strategyMapper.updateById(strategy);
+    }
+
+    /** 持仓按账户、交易所、交易对查找；持仓期间修改这些字段会让旧仓失去策略管理 */
+    private void rejectIfTradingTargetChangedWithOpenPosition(Strategy current, StrategyUpdateDTO dto) {
+        boolean changed = isChanged(current.getExecutionMode(), dto.getExecutionMode())
+                || isChanged(current.getAccountId(), dto.getAccountId())
+                || isChanged(current.getExchange(), dto.getExchange())
+                || isChanged(current.getSymbol(), dto.getSymbol());
+        if (!changed) return;
+        IPositionService service = positionService.getIfAvailable();
+        if (service != null && service.hasOpenPosition(current.getId())) {
+            throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION);
+        }
+    }
+
+    /** DTO 字段为 null 表示不修改 */
+    private static boolean isChanged(Object current, Object updated) {
+        return updated != null && !updated.equals(current);
     }
 
     @Override
