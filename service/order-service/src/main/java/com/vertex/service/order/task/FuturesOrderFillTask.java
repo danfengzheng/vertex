@@ -167,6 +167,9 @@ public class FuturesOrderFillTask {
                     order.getExchange(), order.getSymbol(), PositionSide.SHORT) != null;
         }
         order.setReduceOnly(reduceOnly);
+        if (reduceOnly) {
+            tradeExecutionService.applyLiveFill(order);
+        }
 
         // 开仓时从策略读取杠杆、保证金模式，并设置止损止盈
         Strategy strategy = null;
@@ -192,6 +195,11 @@ public class FuturesOrderFillTask {
             } catch (Exception e) {
                 log.error("[FillPoller] Failed to set SL/TP for order {}: {}", order.getId(), e.getMessage(), e);
             }
+        }
+
+        // 放在止损设置之后，避免查询耗时推迟止损生效
+        if (!reduceOnly) {
+            tradeExecutionService.recordLiveOpenFee(order);
         }
 
         log.info("[FillPoller] Order {} processed: side={} qty={} avgPrice={} reduceOnly={}",

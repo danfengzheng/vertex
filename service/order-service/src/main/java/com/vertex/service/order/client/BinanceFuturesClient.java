@@ -21,6 +21,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 币安合约交易 REST API 客户端
@@ -318,6 +319,50 @@ public class BinanceFuturesClient {
     }
 
     /**
+     * 记账类查询专用客户端：整个请求最多 2 秒。
+     * 这类查询运行在止损 / 策略线程上，不能沿用默认的几十秒超时；失败时有估算兜底。
+     * newBuilder 共享原连接池，开销很小。
+     */
+    private OkHttpClient accountingClient() {
+        return httpClient.newBuilder().callTimeout(2, TimeUnit.SECONDS).build();
+    }
+
+    /** 查询 BNB 的 USDT 标记价，用于折算 BNB 抵扣的手续费（短超时） */
+    public BigDecimal getBnbPriceForFee() {
+        Request request = new Request.Builder()
+                .url(USDM_BASE + "/fapi/v1/premiumIndex?symbol=BNBUSDT").get().build();
+        return executeRequest(accountingClient(), request, "getBnbPrice").getBigDecimal("markPrice");
+    }
+
+    /**
+     * 查询某笔订单的成交明细（下单 / 查单接口不返回手续费，只能从这里取）
+     *
+     * @return 成交数组，每条含 qty / price / commission / commissionAsset；刚成交时可能暂时为空或不全
+     */
+    public JSONArray getUserTrades(String apiKey, String apiSecret, String symbol,
+                                   String exchangeOrderId, MarketType marketType) {
+        String endpoint = marketType == MarketType.USDM ? "/fapi/v1/userTrades" : "/dapi/v1/userTrades";
+
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&orderId=").append(exchangeOrderId);
+        params.append("&limit=1000");
+        params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
+        params.append("&timestamp=").append(System.currentTimeMillis());
+
+        String signature = sign(params.toString(), apiSecret);
+        params.append("&signature=").append(signature);
+
+        Request request = new Request.Builder()
+                .url(baseUrl(marketType) + endpoint + "?" + params)
+                .get()
+                .addHeader("X-MBX-APIKEY", apiKey)
+                .build();
+
+        return executeArrayRequest(accountingClient(), request, "getUserTrades");
+    }
+
+    /**
      * 查询标记价格和资金费率（无需签名）
      *
      * @param symbol     交易对（如 "BTCUSDT"）
@@ -529,7 +574,11 @@ public class BinanceFuturesClient {
     // ─── HTTP 辅助 ─────────────────────────────────────────
 
     private JSONObject executeRequest(Request request, String op) {
-        try (Response response = httpClient.newCall(request).execute()) {
+        return executeRequest(httpClient, request, op);
+    }
+
+    private JSONObject executeRequest(OkHttpClient client, Request request, String op) {
+        try (Response response = client.newCall(request).execute()) {
             ResponseBody rb = response.body();
             String bodyStr = rb != null ? rb.string() : "";
 
@@ -548,7 +597,11 @@ public class BinanceFuturesClient {
     }
 
     private JSONArray executeArrayRequest(Request request, String op) {
-        try (Response response = httpClient.newCall(request).execute()) {
+        return executeArrayRequest(httpClient, request, op);
+    }
+
+    private JSONArray executeArrayRequest(OkHttpClient client, Request request, String op) {
+        try (Response response = client.newCall(request).execute()) {
             ResponseBody rb = response.body();
             String bodyStr = rb != null ? rb.string() : "";
 

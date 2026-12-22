@@ -2,10 +2,12 @@ package com.vertex.service.quote.aggregator;
 
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.service.quote.event.PriceTickEvent;
 import com.vertex.service.quote.notify.CompositeNotifier;
 import com.vertex.service.quote.store.KLineStore;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -28,13 +30,16 @@ public class InMemoryKLineAggregator {
 
     private final KLineStore klineStore;
     private final CompositeNotifier notifier;
+    private final ApplicationEventPublisher eventPublisher;
 
     /** (exchange:symbol:interval) -> 当前根（未收盘） */
     private final Map<String, CurrentBar> currentBars = new ConcurrentHashMap<>();
 
-    public InMemoryKLineAggregator(KLineStore klineStore, CompositeNotifier notifier) {
+    public InMemoryKLineAggregator(KLineStore klineStore, CompositeNotifier notifier,
+                                   ApplicationEventPublisher eventPublisher) {
         this.klineStore = klineStore;
         this.notifier = notifier;
+        this.eventPublisher = eventPublisher;
     }
 
     /**
@@ -66,6 +71,9 @@ public class InMemoryKLineAggregator {
                 }
                 return new CurrentBar(openTime, closeTime, price, quantity);
             });
+        }
+        if (price != null) {
+            eventPublisher.publishEvent(PriceTickEvent.ofTrade(exchange, symbol, price));
         }
     }
 

@@ -57,6 +57,7 @@ public class TradeExecutionService {
     private final ExchangeAccountServiceImpl accountService;
     private final PaperTradingService paperTradingService;
     private final PositionManagementService positionManagementService;
+    private final TradeFeeService tradeFeeService;
     private final BinanceTradeClient binanceTradeClient;
     private final BinanceFuturesClient binanceFuturesClient;
     private final CompositeTradeNotifier compositeTradeNotifier;
@@ -318,7 +319,8 @@ public class TradeExecutionService {
                         position.getExchange(), position.getSymbol(), position.getId());
                 return;
             }
-            positionManagementService.closePosition(position, currentPrice);
+            positionManagementService.closePosition(position, currentPrice,
+                    tradeFeeService.estimate(position.getStrategyId(), currentPrice, position.getQuantity()));
             return;
         }
 
@@ -467,7 +469,8 @@ public class TradeExecutionService {
                         position.getExchange(), position.getSymbol(), targetStage);
                 return;
             }
-            positionManagementService.reducePosition(position, closeQty, currentPrice, targetStage);
+            positionManagementService.reducePosition(position, closeQty, currentPrice,
+                    tradeFeeService.estimate(position.getStrategyId(), currentPrice, closeQty), targetStage);
             applyBreakevenIfConfigured(position, targetStage);
             return;
         }
@@ -578,7 +581,10 @@ public class TradeExecutionService {
     private void doExecute(Order order, Strategy strategy) {
         try {
             if (order.getTradeMode() == ExecutionMode.PAPER) {
-                BigDecimal feeRate = strategy != null ? strategy.getFeeRate() : null;
+                // 平仓单不传 strategy，需自行查出费率，否则平仓手续费会漏算
+                Strategy feeStrategy = strategy != null || order.getStrategyId() == null
+                        ? strategy : strategyRefMapper.selectById(order.getStrategyId());
+                BigDecimal feeRate = feeStrategy != null ? feeStrategy.getFeeRate() : null;
                 paperTradingService.simulateFill(order, feeRate);
             } else {
                 if (applySlippageProtection(order)) {
@@ -609,11 +615,24 @@ public class TradeExecutionService {
                     order.setMarginType(strategy.getMarginType());
                 }
 
+                boolean liveFutures = order.getTradeMode() == ExecutionMode.LIVE
+                        && mt != null && mt.isFutures();
+                // 成交状态已先落库，再查手续费；查询失败时按费率估算，不影响结算
+                if (liveFutures && order.isReduceOnly()) {
+                    applyLiveFill(order);
+                    orderMapper.updateById(order);
+                }
+
                 positionManagementService.updatePosition(order);
 
                 // 设置止盈止损（开仓订单 + 策略有配置；含现货BUY和合约SHORT开仓）
                 if (strategy != null && !order.isReduceOnly()) {
                     setStopLossTakeProfit(order, strategy);
+                }
+
+                // 开仓手续费放在止损设置之后，避免查询耗时推迟止损生效
+                if (liveFutures && !order.isReduceOnly()) {
+                    recordLiveOpenFee(order);
                 }
             }
 
@@ -624,6 +643,40 @@ public class TradeExecutionService {
             order.setErrorMsg(e.getMessage());
             orderMapper.updateById(order);
             log.error("Trade execution failed for order {}: {}", order.getId(), e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 合约实盘平仓：用成交明细写入真实手续费和均价。
+     * 对账确认的平仓单原本以标记价作为成交价，这里会被真实均价替换。
+     */
+    public void applyLiveFill(Order order) {
+        TradeFeeService.LiveFill fill = tradeFeeService.resolveLiveFuturesFill(order);
+        order.setFee(fill.fee());
+        if (fill.avgPrice() != null) {
+            order.setFilledPrice(fill.avgPrice());
+        }
+    }
+
+    /**
+     * 合约实盘开仓：持仓和止损就绪后，查询开仓手续费并计入已实现盈亏（与模拟盘一致）。
+     * 不抛异常：此时仓位已建立，手续费记账失败不能让订单被标记为失败。
+     */
+    public void recordLiveOpenFee(Order order) {
+        try {
+            // 先取持仓 ID 再查手续费：即使期间被止损平掉，也能记到这笔持仓上
+            Position position = positionManagementService.findOpenPosition(
+                    order.getStrategyId(), order.getAccountId(), order.getExchange(), order.getSymbol(),
+                    order.getSide() == OrderSide.BUY ? PositionSide.LONG : PositionSide.SHORT);
+            order.setFee(tradeFeeService.resolveLiveFuturesFill(order).fee());
+            orderMapper.updateById(order);
+            if (position == null) {
+                log.warn("[Fee] No open position for order {}, open fee {} not booked", order.getId(), order.getFee());
+                return;
+            }
+            positionManagementService.deductFee(position.getId(), order.getFee());
+        } catch (Exception e) {
+            log.error("[Fee] Failed to book open fee for order {}: {}", order.getId(), e.getMessage(), e);
         }
     }
 
@@ -973,6 +1026,23 @@ public class TradeExecutionService {
      * 提交平仓订单（合约专用，始终 AUTO 执行以避免延迟造成风险）
      */
     private void submitCloseOrder(Position position, ExecutionMode executionMode, MarketType marketType) {
+        // 与止损平仓共用 per-position 锁：K 线收盘的同一次推送可能同时触发信号反手和实时止损。
+        // 这里等待而非跳过，确保旧仓处理完再继续反向开仓；止损路径不持有 strategyLocks，无死锁。
+        ReentrantLock lock = positionCloseLocks.computeIfAbsent(position.getId(), id -> new ReentrantLock(true));
+        lock.lock();
+        try {
+            if (!positionManagementService.isStillOpen(position.getId())) {
+                log.info("[Futures] Position {} already closed, skipping signal close", position.getId());
+                return;
+            }
+            submitCloseOrderLocked(position, executionMode, marketType);
+        } finally {
+            lock.unlock();
+            positionCloseLocks.remove(position.getId(), lock);
+        }
+    }
+
+    private void submitCloseOrderLocked(Position position, ExecutionMode executionMode, MarketType marketType) {
         OrderSide closeSide = position.getSide() == PositionSide.LONG ? OrderSide.SELL : OrderSide.BUY;
 
         Order order = new Order();

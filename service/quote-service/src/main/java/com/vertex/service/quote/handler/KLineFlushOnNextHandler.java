@@ -2,10 +2,12 @@ package com.vertex.service.quote.handler;
 
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.service.quote.event.PriceTickEvent;
 import com.vertex.service.quote.notify.CompositeNotifier;
 import com.vertex.service.quote.store.KLineStore;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 
 import java.util.concurrent.ConcurrentHashMap;
@@ -29,6 +31,7 @@ public class KLineFlushOnNextHandler {
 
     private final KLineStore klineStore;
     private final CompositeNotifier notifier;
+    private final ApplicationEventPublisher eventPublisher;
 
     /** key: exchange:symbol:interval -> 上一根 KLine（用于在见到下一 openTime 时以 closed 入库） */
     private final ConcurrentHashMap<String, KLine> lastByKey = new ConcurrentHashMap<>();
@@ -77,6 +80,9 @@ public class KLineFlushOnNextHandler {
         }
 
         klineStore.save(kline);
+        if (kline.getClose() != null && kline.getOpenTime() != null) {
+            eventPublisher.publishEvent(PriceTickEvent.ofKLine(kline));
+        }
         if (Boolean.TRUE.equals(kline.getClosed())) {
             notifier.notifyKLine(kline);
         }

@@ -20,6 +20,15 @@ public class TradingProperties {
     /** 默认执行模式 */
     private String defaultExecutionMode = "PAPER";
 
+    /** 止盈止损轮询间隔（毫秒），同时也是平仓未成功时的最短重试间隔 */
+    private long slTpCheckInterval = 10_000;
+
+    /** 是否启用行情推送驱动的实时止损；关闭后仅靠轮询 */
+    private boolean realtimeStopEnabled = true;
+
+    /** 实时止损处理推送行情的间隔（毫秒），即收到行情后的最大检查延迟 */
+    private long realtimeStopInterval = 500;
+
     /** 币安配置 */
     private Binance binance = new Binance();
 

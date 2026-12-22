@@ -305,15 +305,17 @@ public class PositionManagementService {
      * 若另一线程已将状态改为 CLOSED，本次影响行数为 0，方法返回 {@code false} 并跳过后续结算，
      * 作为应用层 per-position 锁（{@link TradeExecutionService#executeClose}）的兜底保障。</p>
      *
+     * @param fee 本次平仓手续费（报价资产），从已实现盈亏中扣除
      * @return {@code true} 表示本线程成功完成平仓；{@code false} 表示已被并发线程抢先关闭，调用方应跳过后续逻辑
      */
-    public boolean closePosition(Position position, BigDecimal closePrice) {
+    public boolean closePosition(Position position, BigDecimal closePrice, BigDecimal fee) {
         BigDecimal pnl;
         if (position.getSide() == PositionSide.SHORT) {
             pnl = position.getEntryPrice().subtract(closePrice).multiply(position.getQuantity());
         } else {
             pnl = closePrice.subtract(position.getEntryPrice()).multiply(position.getQuantity());
         }
+        pnl = pnl.subtract(fee);
         BigDecimal newRealizedPnl = position.getRealizedPnl().add(pnl);
         LocalDateTime closedAt = LocalDateTime.now(ZoneOffset.UTC);
 
@@ -345,8 +347,8 @@ public class PositionManagementService {
         position.setUnrealizedPnl(BigDecimal.ZERO);
         position.setStatus(PositionStatus.CLOSED);
 
-        log.info("Position {} closed: {} {} closePrice={} pnl={}",
-                position.getSide(), position.getExchange(), position.getSymbol(), closePrice, pnl);
+        log.info("Position {} closed: {} {} closePrice={} fee={} netPnl={}",
+                position.getSide(), position.getExchange(), position.getSymbol(), closePrice, fee, pnl);
 
         // 发布 PositionClosedEvent：strategy-service 的 StrategyCooldownState 据此启动冷静期。
         // 仅在 mid-bar 关仓路径（StopLossTakeProfitTask 设置的 ThreadLocal flag）下触发，
@@ -411,7 +413,7 @@ public class PositionManagementService {
             if (triggered) {
                 log.info("Stop loss triggered: {} {} {} currentPrice={} stopLossPrice={}",
                         position.getSide(), position.getExchange(), position.getSymbol(), currentPrice, stopLossPrice);
-                closePosition(position, currentPrice);
+                closePosition(position, currentPrice, BigDecimal.ZERO);
                 return true;
             }
         }
@@ -433,7 +435,7 @@ public class PositionManagementService {
             if (triggered) {
                 log.info("Take profit triggered: {} {} {} currentPrice={} takeProfitPrice={}",
                         position.getSide(), position.getExchange(), position.getSymbol(), currentPrice, takeProfitPrice);
-                closePosition(position, currentPrice);
+                closePosition(position, currentPrice, BigDecimal.ZERO);
                 return true;
             }
         }
@@ -550,13 +552,14 @@ public class PositionManagementService {
      * </p>
      */
     public void reducePosition(Position position, BigDecimal closeQty,
-                                BigDecimal closePrice, int targetStage) {
+                                BigDecimal closePrice, BigDecimal fee, int targetStage) {
         BigDecimal pnl;
         if (position.getSide() == PositionSide.SHORT) {
             pnl = position.getEntryPrice().subtract(closePrice).multiply(closeQty);
         } else {
             pnl = closePrice.subtract(position.getEntryPrice()).multiply(closeQty);
         }
+        pnl = pnl.subtract(fee);
         BigDecimal newRealizedPnl = position.getRealizedPnl() == null
                 ? pnl : position.getRealizedPnl().add(pnl);
         BigDecimal remain = position.getQuantity().subtract(closeQty);
@@ -584,8 +587,8 @@ public class PositionManagementService {
         position.setTakeProfit(nextTakeProfit);
         updateUnrealizedPnl(position);
 
-        log.info("[PartialClose PAPER] position={} stage={} closeQty={} closePrice={} pnl={} remain={} nextTp={}",
-                position.getId(), targetStage, closeQty, closePrice, pnl, remain, nextTakeProfit);
+        log.info("[PartialClose PAPER] position={} stage={} closeQty={} closePrice={} fee={} netPnl={} remain={} nextTp={}",
+                position.getId(), targetStage, closeQty, closePrice, fee, pnl, remain, nextTakeProfit);
     }
 
     /**
@@ -682,6 +685,16 @@ public class PositionManagementService {
                 position.getExchange(), position.getSymbol(),
                 position.getStopLoss(), position.getTakeProfit(),
                 position.getTakeProfitStage(), position.getInitialQuantity());
+    }
+
+    /**
+     * 从已实现盈亏中扣除手续费。用数据库自减而非读后写，避免覆盖并发的平仓结算。
+     */
+    public void deductFee(Long positionId, BigDecimal fee) {
+        if (fee == null || fee.signum() == 0) return;
+        positionMapper.update(null, new LambdaUpdateWrapper<Position>()
+                .eq(Position::getId, positionId)
+                .setSql("realized_pnl = COALESCE(realized_pnl, 0) - {0}", fee));
     }
 
     /**
