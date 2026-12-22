@@ -39,14 +39,16 @@ public final class BacktestCacheKey {
      * 回测引擎版本号。BacktestService 重大变更时手工 +1（或换成 git commit hash 自动注入）。
      * 一旦改动，所有旧缓存自动失效，所有用户重新计算回测。
      */
-    public static final String ENGINE_VERSION = "v1.1";
+    public static final String ENGINE_VERSION = "v1.2";
 
     private BacktestCacheKey() {}
 
     /**
      * 计算 cacheKey（SHA256 hex，64 字符）。
+     *
+     * @param lastBar 回测区间内最后一根 K 线的标识，新 K 线到达后同一区间不再命中旧结果
      */
-    public static String compute(Strategy strategy, BacktestConfigDTO config) {
+    public static String compute(Strategy strategy, BacktestConfigDTO config, String lastBar) {
         TreeMap<String, Object> snapshot = new TreeMap<>();
 
         // ── 引擎版本号（关键） ────────────────────────────
@@ -68,6 +70,8 @@ public final class BacktestCacheKey {
         snapshot.put("positionRatio", normBd(strategy.getPositionRatio()));
         snapshot.put("initialCapital", normBd(strategy.getInitialCapital()));
         snapshot.put("leverage", strategy.getLeverage());
+        // 实盘下单另留 2% 余量，影响仓位
+        snapshot.put("executionMode", strategy.getExecutionMode() == null ? null : strategy.getExecutionMode().name());
         snapshot.put("marginType", strategy.getMarginType() == null ? null : strategy.getMarginType().name());
         snapshot.put("feeRate", normBd(strategy.getFeeRate()));
 
@@ -105,6 +109,8 @@ public final class BacktestCacheKey {
         snapshot.put("cfgInitialCapital", normBd(config.getInitialCapital()));
         snapshot.put("cfgPositionRatio",  normBd(config.getPositionRatio()));
         snapshot.put("cfgFeeRate",        normBd(config.getFeeRate()));
+        snapshot.put("cfgSlippageRate",   normBd(config.getSlippageRate()));
+        snapshot.put("lastBar", lastBar);
 
         // TreeMap 已保证 key 排序；JSON.toJSONString 默认按 Map 迭代顺序输出 → 稳定一致。
         // 不需要 MapSortField（那是给非有序 Map 用的，本处会引入额外开销）。

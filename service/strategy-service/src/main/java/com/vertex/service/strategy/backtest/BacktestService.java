@@ -18,6 +18,7 @@ import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.vo.strategy.BacktestResultVO;
 import com.vertex.model.vo.strategy.BacktestResultVO.EquityPoint;
 import com.vertex.model.vo.strategy.BacktestResultVO.TradeRecord;
+import com.vertex.service.quote.source.rest.BinanceFuturesHistoryClient;
 import com.vertex.service.quote.store.KLineStore;
 import com.vertex.service.strategy.engine.IndicatorCalculationEngine;
 import com.vertex.service.strategy.engine.SignalGenerator;
@@ -28,6 +29,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.PositionSide;
 import com.vertex.model.entity.trading.StopLossStage;
 import com.vertex.service.strategy.config.StrategyProperties;
@@ -48,6 +50,14 @@ import java.util.*;
 @RequiredArgsConstructor
 public class BacktestService {
 
+    /** 成交价来源：现货策略 / 合约价 / 应为合约但数据不可用而退回现货价 */
+    static final String SOURCE_SPOT = "SPOT";
+    static final String SOURCE_FUTURES = "FUTURES";
+    static final String SOURCE_SPOT_FALLBACK = "SPOT_FALLBACK";
+
+    /** 与实盘 TradeExecutionService 下单时预留的余量一致 */
+    private static final BigDecimal LIVE_AMOUNT_FACTOR = new BigDecimal("0.98");
+
     private final StrategyMapper strategyMapper;
     private final KLineStore klineStore;
     private final IndicatorCalculationEngine indicatorEngine;
@@ -67,6 +77,10 @@ public class BacktestService {
      */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private AiAnalysisStore aiAnalysisStore;
+
+    /** 合约历史数据，未注册时合约策略按现货价回测并在结果中标明 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BinanceFuturesHistoryClient futuresHistoryClient;
 
     /**
      * AI 分析服务（vertex.ai.gemini.enabled=true 时才注册）。
@@ -89,16 +103,18 @@ public class BacktestService {
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
         }
+        applyDefaults(config, strategy);
 
         // ── 缓存命中检查 ────────────────────────────────────────────
         // 只要 aiAnalysisStore 注册了就启用缓存（不依赖 AI 服务）。
         String cacheKey = null;
         boolean forceRefresh = Boolean.TRUE.equals(config.getForceRefresh());
         if (aiAnalysisStore != null) {
-            cacheKey = BacktestCacheKey.compute(strategy, config);
+            cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config));
             if (!forceRefresh) {
                 BacktestResultVO cached = aiAnalysisStore.getBacktestResult(cacheKey);
-                if (cached != null) {
+                // 合约数据当时不可用而退回现货价的结果不复用，重新尝试
+                if (cached != null && !SOURCE_SPOT_FALLBACK.equals(cached.getPriceSource())) {
                     cached.setCached(Boolean.TRUE);
                     cached.setCacheKey(cacheKey);
                     if (cached.getCachedAt() == null) cached.setCachedAt(System.currentTimeMillis());
@@ -230,8 +246,15 @@ public class BacktestService {
         }
 
         // 3. 执行模拟交易
+        FuturesData futures = loadFuturesData(strategy, config, mainKlines);
+        BacktestFills fills = new BacktestFills(config.getSlippageRate(), futures.closes(), futures.funding(),
+                mainIntervalMillis);
         BacktestResultVO result = simulateTrades(strategy, indicatorConfigs, exitConfigs,
-                mainKlines, allKlinesByInterval, config, mainRequired);
+                mainKlines, allKlinesByInterval, config, mainRequired, fills);
+        result.setPriceSource(futures.source());
+        result.setPositionRatio(config.getPositionRatio());
+        result.setFeeRate(config.getFeeRate());
+        result.setSlippageRate(config.getSlippageRate());
 
         // ── 缓存写入 + 异步 AI 批量分析 ───────────────────────────────
         if (aiAnalysisStore != null && cacheKey != null) {
@@ -275,6 +298,68 @@ public class BacktestService {
         return result;
     }
 
+    /** 未传的参数取策略配置，与实盘保持一致 */
+    static void applyDefaults(BacktestConfigDTO config, Strategy strategy) {
+        if (config.getPositionRatio() == null) {
+            config.setPositionRatio(strategy.getPositionRatio() != null ? strategy.getPositionRatio() : BigDecimal.ONE);
+        }
+        if (config.getFeeRate() == null) {
+            config.setFeeRate(strategy.getFeeRate() != null ? strategy.getFeeRate()
+                    : new BigDecimal(isFutures(strategy) ? "0.0005" : "0.001"));
+        }
+        if (config.getSlippageRate() == null) {
+            config.setSlippageRate(new BigDecimal("0.0002"));
+        }
+    }
+
+    private static boolean isFutures(Strategy strategy) {
+        return strategy.getLeverage() != null && strategy.getLeverage() > 1;
+    }
+
+    /** 回测区间内最后一根 K 线；有新 K 线时缓存自动失效 */
+    private String lastBarFingerprint(Strategy strategy, BacktestConfigDTO config) {
+        List<KLine> last = klineStore.query(strategy.getExchange(), strategy.getSymbol(), strategy.getInterval(),
+                config.getStartTime(), config.getEndTime(), 1, false);
+        if (last == null || last.isEmpty()) return "none";
+        KLine k = last.get(0);
+        return k.getOpenTime() + ":" + (k.getClose() == null ? "" : k.getClose().stripTrailingZeros().toPlainString());
+    }
+
+    private record FuturesData(String source, Map<Long, BigDecimal> closes, NavigableMap<Long, BigDecimal> funding) {
+        static FuturesData spot(String source) {
+            return new FuturesData(source, Map.of(), Collections.emptyNavigableMap());
+        }
+    }
+
+    /** 合约策略加载合约收盘价和资金费率；不可用时退回现货价，并在结果中标明 */
+    private FuturesData loadFuturesData(Strategy strategy, BacktestConfigDTO config, List<KLine> mainKlines) {
+        if (!isFutures(strategy)) return FuturesData.spot(SOURCE_SPOT);
+        if (futuresHistoryClient == null || !"binance".equalsIgnoreCase(strategy.getExchange())) {
+            return FuturesData.spot(SOURCE_SPOT_FALLBACK);
+        }
+        List<Long> openTimes = mainKlines.stream()
+                .filter(k -> k.getOpenTime() >= config.getStartTime() && !Boolean.FALSE.equals(k.getClosed()))
+                .map(KLine::getOpenTime).toList();
+        if (openTimes.isEmpty()) return FuturesData.spot(SOURCE_SPOT_FALLBACK);
+        try {
+            Map<Long, BigDecimal> closes = futuresHistoryClient.closes(
+                    strategy.getSymbol(), strategy.getInterval(), openTimes);
+            long missing = openTimes.stream().filter(t -> !closes.containsKey(t)).count();
+            // 首根缺失时没有可沿用的价差；最近一两根可能尚未收盘，不算缺失
+            if (!closes.containsKey(openTimes.get(0)) || missing > Math.max(2, openTimes.size() / 100)) {
+                log.warn("[Backtest] futures K-lines incomplete: symbol={} missing={}/{}",
+                        strategy.getSymbol(), missing, openTimes.size());
+                return FuturesData.spot(SOURCE_SPOT_FALLBACK);
+            }
+            return new FuturesData(SOURCE_FUTURES, closes, futuresHistoryClient.fundingRates(strategy.getSymbol(),
+                    config.getStartTime(), openTimes.get(openTimes.size() - 1) + strategy.getInterval().getMillis()));
+        } catch (Exception e) {
+            log.warn("[Backtest] futures data unavailable, using spot prices: symbol={} err={}",
+                    strategy.getSymbol(), e.getMessage());
+            return FuturesData.spot(SOURCE_SPOT_FALLBACK);
+        }
+    }
+
     /**
      * 从 BacktestBarProvider 获取 ATR 计算所需的 K 线窗口。
      * 优先使用 atrInterval，若该周期无数据则回退到主周期。
@@ -297,7 +382,8 @@ public class BacktestService {
             List<KLine> klines,
             Map<KLineInterval, List<KLine>> allKlinesByInterval,
             BacktestConfigDTO config,
-            int mainRequiredDataPoints) {
+            int mainRequiredDataPoints,
+            BacktestFills fills) {
 
         int maxKlineHistory = properties.getEngine().getMaxKlineHistory();
         int warmup = properties.getEngine().getWarmupMultiplier();
@@ -327,6 +413,9 @@ public class BacktestService {
         PositionSide positionSide = null;
         // 开仓时实际占用的保证金（合约平仓时返还保证金+盈亏，而非返还名义价值）
         BigDecimal marginPaid = BigDecimal.ZERO;
+        // 当前持仓尚未结入盈亏的开仓手续费和已付资金费，平仓时计入该笔盈亏
+        BigDecimal openFee = BigDecimal.ZERO;
+        BigDecimal fundingPaid = BigDecimal.ZERO;
 
         List<TradeRecord> trades = new ArrayList<>();
         List<EquityPoint> equityCurve = new ArrayList<>();
@@ -442,6 +531,12 @@ public class BacktestService {
             }
 
 
+            fills.advance(currentKline);
+            if (inPosition) {
+                fundingPaid = fundingPaid.add(fills.funding(currentKline, entryTime, position,
+                        positionSide == PositionSide.SHORT));
+            }
+
             // 调用指标计算引擎（每周期取一次 bar，追加 PartialBar，计算所有指标）
             List<IndicatorResult> results = indicatorEngine.computeAll(strategy, configs, barProvider);
             if (!IndicatorCalculationEngine.hasEnoughData(results)) {
@@ -533,7 +628,9 @@ public class BacktestService {
                     // ── 分阶段止盈：TP 命中且启用分阶段，可能是部分平仓 ─────
                     boolean isStagedPartial = tpHit && hasStagedTp
                             && takeProfitStage < stagedPcts.size();
-                    BigDecimal exitPrice = stopHit ? stopLossPrice : takeProfitPrice;
+                    BigDecimal exitPrice = fills.exit(stopHit
+                            ? BacktestFills.stopWithGap(stopLossPrice, currentKline, isShortPos)
+                            : takeProfitPrice, isShortPos);
                     String exitReason   = stopHit ? "STOP_LOSS" : "TAKE_PROFIT";
 
                     if (isStagedPartial) { // 分阶段 TP 部分平仓 / 末档扫尾
@@ -560,11 +657,15 @@ public class BacktestService {
                             }
                         }
                         BigDecimal partialExitValue = closeQty.multiply(exitPrice);
-                        BigDecimal partialFee = partialExitValue.multiply(config.getFeeRate());
+                        // 开仓手续费与已付资金费按平仓数量分摊
+                        BigDecimal share = closeQty.divide(position, 10, RoundingMode.HALF_UP);
+                        BigDecimal openFeeShare = openFee.multiply(share);
+                        BigDecimal fundingShare = fundingPaid.multiply(share);
+                        BigDecimal partialFee = partialExitValue.multiply(config.getFeeRate()).add(openFeeShare);
                         BigDecimal partialPnl = isShortPos
                                 ? closeQty.multiply(entryPrice.subtract(exitPrice))
                                 : closeQty.multiply(exitPrice.subtract(entryPrice));
-                        BigDecimal partialProfit = partialPnl.subtract(partialFee);
+                        BigDecimal partialProfit = partialPnl.subtract(partialFee).subtract(fundingShare);
                         // 按比例返还保证金：分摊 initialMargin × (closeQty / initialPosition)
                         BigDecimal returnedMargin = initialMargin.compareTo(BigDecimal.ZERO) > 0
                                 ? initialMargin.multiply(closeQty)
@@ -584,15 +685,18 @@ public class BacktestService {
                                 .quantity(closeQty.setScale(8, RoundingMode.HALF_UP))
                                 .profit(partialProfit.setScale(2, RoundingMode.HALF_UP))
                                 .profitPercent(partialProfitPct.setScale(2, RoundingMode.HALF_UP))
+                                .fee(partialFee.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingShare.setScale(4, RoundingMode.HALF_UP))
                                 .exitReason("TAKE_PROFIT_" + nextStage)
                                 .build());
 
                         capital  = capital.add(returnedMargin).add(partialProfit);
                         position = position.subtract(closeQty);
+                        openFee = openFee.subtract(openFeeShare);
+                        fundingPaid = fundingPaid.subtract(fundingShare);
                         marginPaid = marginPaid.subtract(returnedMargin)
                                 .max(BigDecimal.ZERO);
                         takeProfitStage = nextStage;
-                        currentPrice = exitPrice;
 
                         // 保本钩子：触发指定档后将止损上移到入场价（与实盘一致）
                         if (breakevenAfterStage != null && breakevenAfterStage == nextStage) {
@@ -631,12 +735,12 @@ public class BacktestService {
                         }
                     } else { // 非分阶段路径 → 全平
                     BigDecimal exitValue = position.multiply(exitPrice);
-                    BigDecimal fee       = exitValue.multiply(config.getFeeRate());
+                    BigDecimal fee       = exitValue.multiply(config.getFeeRate()).add(openFee);
                     // SHORT：价格下跌盈利；LONG：价格上涨盈利
                     BigDecimal pnl = isShortPos
                             ? position.multiply(entryPrice.subtract(exitPrice))
                             : position.multiply(exitPrice.subtract(entryPrice));
-                    BigDecimal profit    = pnl.subtract(fee);
+                    BigDecimal profit    = pnl.subtract(fee).subtract(fundingPaid);
                     BigDecimal profitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                             ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                             : BigDecimal.ZERO;
@@ -650,6 +754,8 @@ public class BacktestService {
                             .quantity(position.setScale(8, RoundingMode.HALF_UP))
                             .profit(profit.setScale(2, RoundingMode.HALF_UP))
                             .profitPercent(profitPct.setScale(2, RoundingMode.HALF_UP))
+                            .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                            .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                             .exitReason(exitReason)
                             .build());
 
@@ -669,8 +775,6 @@ public class BacktestService {
                     initialMargin   = BigDecimal.ZERO;
                     takeProfitStage = 0;
                     closedByStopOrTp = true;
-                    // 止损/止盈当根 K 线权益以出场价结算
-                    currentPrice = exitPrice;
 
                     // 止损熔断：止损触发且实际亏损时，暂停开仓 24 小时
                     if (hasPauseOnStopLoss && stopHit && profit.compareTo(BigDecimal.ZERO) < 0) {
@@ -695,13 +799,14 @@ public class BacktestService {
                             ? currentKline.getHigh() != null && currentKline.getHigh().compareTo(superTrendStopLossPrice) >= 0
                             : currentKline.getLow()  != null && currentKline.getLow().compareTo(superTrendStopLossPrice)  <= 0;
                     if (stHit) {
-                        BigDecimal exitPrice = superTrendStopLossPrice;
+                        BigDecimal exitPrice = fills.exit(
+                                BacktestFills.stopWithGap(superTrendStopLossPrice, currentKline, isShortPos), isShortPos);
                         BigDecimal exitVal   = position.multiply(exitPrice);
-                        BigDecimal fee       = exitVal.multiply(config.getFeeRate());
+                        BigDecimal fee       = exitVal.multiply(config.getFeeRate()).add(openFee);
                         BigDecimal pnl       = isShortPos
                                 ? position.multiply(entryPrice.subtract(exitPrice))
                                 : position.multiply(exitPrice.subtract(entryPrice));
-                        BigDecimal profit    = pnl.subtract(fee);
+                        BigDecimal profit    = pnl.subtract(fee).subtract(fundingPaid);
                         BigDecimal profitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                                 ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                                 : BigDecimal.ZERO;
@@ -713,6 +818,8 @@ public class BacktestService {
                                 .quantity(position.setScale(8, RoundingMode.HALF_UP))
                                 .profit(profit.setScale(2, RoundingMode.HALF_UP))
                                 .profitPercent(profitPct.setScale(2, RoundingMode.HALF_UP))
+                                .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                                 .exitReason("SUPERTREND_STOP").build());
                         capital      = capital.add(marginPaid).add(profit);
                         marginPaid   = BigDecimal.ZERO; position = BigDecimal.ZERO;
@@ -723,7 +830,6 @@ public class BacktestService {
                         superTrendStopLossPrice = null;
                         initialPosition = BigDecimal.ZERO; initialMargin = BigDecimal.ZERO; takeProfitStage = 0;
                         closedByStopOrTp = true;
-                        currentPrice = exitPrice;
                         // 止损熔断：SuperTrend 止损触发且实际亏损时，暂停开仓 24 小时
                         if (hasPauseOnStopLoss && profit.compareTo(BigDecimal.ZERO) < 0) {
                             boolean notPaused = tradingPausedUntilMs <= 0
@@ -759,12 +865,13 @@ public class BacktestService {
                                 && currentKline.getLow().compareTo(dropExitPrice) <= 0;
                     }
                     if (dropTriggered) {
+                        dropExitPrice = fills.exit(dropExitPrice, isShortPos);
                         BigDecimal exitVal = position.multiply(dropExitPrice);
-                        BigDecimal fee     = exitVal.multiply(config.getFeeRate());
+                        BigDecimal fee     = exitVal.multiply(config.getFeeRate()).add(openFee);
                         BigDecimal pnl     = isShortPos
                                 ? position.multiply(entryPrice.subtract(dropExitPrice))
                                 : position.multiply(dropExitPrice.subtract(entryPrice));
-                        BigDecimal profit  = pnl.subtract(fee);
+                        BigDecimal profit  = pnl.subtract(fee).subtract(fundingPaid);
                         BigDecimal profitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                                 ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                                 : BigDecimal.ZERO;
@@ -776,6 +883,8 @@ public class BacktestService {
                                 .quantity(position.setScale(8, RoundingMode.HALF_UP))
                                 .profit(profit.setScale(2, RoundingMode.HALF_UP))
                                 .profitPercent(profitPct.setScale(2, RoundingMode.HALF_UP))
+                                .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                                 .exitReason("TRAILING_DROP").build());
                         capital      = capital.add(marginPaid).add(profit);
                         marginPaid   = BigDecimal.ZERO;
@@ -789,7 +898,6 @@ public class BacktestService {
                         superTrendStopLossPrice = null;
                         initialPosition = BigDecimal.ZERO; initialMargin = BigDecimal.ZERO; takeProfitStage = 0;
                         closedByStopOrTp = true;
-                        currentPrice = dropExitPrice;
 
                         // 止损熔断：峰值回撤止损触发且实际亏损时，暂停开仓 24 小时
                         if (hasPauseOnStopLoss && profit.compareTo(BigDecimal.ZERO) < 0) {
@@ -820,12 +928,13 @@ public class BacktestService {
                 // 时间止损：超过最大持仓K线数强制平仓
                 if (strategy.getMaxHoldingBars() != null && openBarCount >= strategy.getMaxHoldingBars()) {
                     boolean isShortExit = positionSide == PositionSide.SHORT;
-                    BigDecimal exitValue = position.multiply(currentPrice);
-                    BigDecimal fee = exitValue.multiply(config.getFeeRate());
+                    BigDecimal exitPrice = fills.exit(currentPrice, isShortExit);
+                    BigDecimal exitValue = position.multiply(exitPrice);
+                    BigDecimal fee = exitValue.multiply(config.getFeeRate()).add(openFee);
                     BigDecimal pnl = isShortExit
-                            ? position.multiply(entryPrice.subtract(currentPrice))
-                            : position.multiply(currentPrice.subtract(entryPrice));
-                    BigDecimal profit = pnl.subtract(fee);
+                            ? position.multiply(entryPrice.subtract(exitPrice))
+                            : position.multiply(exitPrice.subtract(entryPrice));
+                    BigDecimal profit = pnl.subtract(fee).subtract(fundingPaid);
                     BigDecimal profitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                             ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                             : BigDecimal.ZERO;
@@ -835,10 +944,12 @@ public class BacktestService {
                             .exitTime(currentKline.getOpenTime())
                             .type(isShortExit ? "SHORT" : "LONG")
                             .entryPrice(entryPrice.setScale(8, RoundingMode.HALF_UP))
-                            .exitPrice(currentPrice.setScale(8, RoundingMode.HALF_UP))
+                            .exitPrice(exitPrice.setScale(8, RoundingMode.HALF_UP))
                             .quantity(position.setScale(8, RoundingMode.HALF_UP))
                             .profit(profit.setScale(2, RoundingMode.HALF_UP))
                             .profitPercent(profitPct.setScale(2, RoundingMode.HALF_UP))
+                            .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                            .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                             .exitReason("MAX_BARS")
                             .build());
 
@@ -873,12 +984,13 @@ public class BacktestService {
                                  || (positionSide == PositionSide.SHORT && exitSignal.getSignalType() == SignalType.BUY));
                         if (indExitTriggered) {
                             boolean isShortExit2 = positionSide == PositionSide.SHORT;
-                            BigDecimal exitValue = position.multiply(currentPrice);
-                            BigDecimal fee = exitValue.multiply(config.getFeeRate());
+                            BigDecimal exitPrice = fills.exit(currentPrice, isShortExit2);
+                            BigDecimal exitValue = position.multiply(exitPrice);
+                            BigDecimal fee = exitValue.multiply(config.getFeeRate()).add(openFee);
                             BigDecimal pnl = isShortExit2
-                                    ? position.multiply(entryPrice.subtract(currentPrice))
-                                    : position.multiply(currentPrice.subtract(entryPrice));
-                            BigDecimal profit = pnl.subtract(fee);
+                                    ? position.multiply(entryPrice.subtract(exitPrice))
+                                    : position.multiply(exitPrice.subtract(entryPrice));
+                            BigDecimal profit = pnl.subtract(fee).subtract(fundingPaid);
                             BigDecimal profitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                                     ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                                     : BigDecimal.ZERO;
@@ -888,10 +1000,12 @@ public class BacktestService {
                                     .exitTime(currentKline.getOpenTime())
                                     .type(isShortExit2 ? "SHORT" : "LONG")
                                     .entryPrice(entryPrice.setScale(8, RoundingMode.HALF_UP))
-                                    .exitPrice(currentPrice.setScale(8, RoundingMode.HALF_UP))
+                                    .exitPrice(exitPrice.setScale(8, RoundingMode.HALF_UP))
                                     .quantity(position.setScale(8, RoundingMode.HALF_UP))
                                     .profit(profit.setScale(2, RoundingMode.HALF_UP))
                                     .profitPercent(profitPct.setScale(2, RoundingMode.HALF_UP))
+                                    .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                                    .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                                     .exitReason("INDICATOR_EXIT")
                                     .build());
 
@@ -929,12 +1043,13 @@ public class BacktestService {
                     double thr = strategy.getExitOnOppositeVoteRatio().doubleValue();
                     if (thr > 0 && closeRatio >= thr) {
                         boolean isShortExitVote = positionSide == PositionSide.SHORT;
-                        BigDecimal exitValueVote = position.multiply(currentPrice);
-                        BigDecimal feeVote = exitValueVote.multiply(config.getFeeRate());
+                        BigDecimal exitPrice = fills.exit(currentPrice, isShortExitVote);
+                        BigDecimal exitValueVote = position.multiply(exitPrice);
+                        BigDecimal feeVote = exitValueVote.multiply(config.getFeeRate()).add(openFee);
                         BigDecimal pnlVote = isShortExitVote
-                                ? position.multiply(entryPrice.subtract(currentPrice))
-                                : position.multiply(currentPrice.subtract(entryPrice));
-                        BigDecimal profitVote = pnlVote.subtract(feeVote);
+                                ? position.multiply(entryPrice.subtract(exitPrice))
+                                : position.multiply(exitPrice.subtract(entryPrice));
+                        BigDecimal profitVote = pnlVote.subtract(feeVote).subtract(fundingPaid);
                         BigDecimal profitPctVote = marginPaid.compareTo(BigDecimal.ZERO) > 0
                                 ? profitVote.divide(marginPaid, 6, RoundingMode.HALF_UP)
                                         .multiply(new BigDecimal("100"))
@@ -945,10 +1060,12 @@ public class BacktestService {
                                 .exitTime(currentKline.getOpenTime())
                                 .type(isShortExitVote ? "SHORT" : "LONG")
                                 .entryPrice(entryPrice.setScale(8, RoundingMode.HALF_UP))
-                                .exitPrice(currentPrice.setScale(8, RoundingMode.HALF_UP))
+                                .exitPrice(exitPrice.setScale(8, RoundingMode.HALF_UP))
                                 .quantity(position.setScale(8, RoundingMode.HALF_UP))
                                 .profit(profitVote.setScale(2, RoundingMode.HALF_UP))
                                 .profitPercent(profitPctVote.setScale(2, RoundingMode.HALF_UP))
+                                .fee(feeVote.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                                 .exitReason("NEUTRAL_VOTE_EXIT")
                                 .build());
 
@@ -977,10 +1094,11 @@ public class BacktestService {
             // SHORT 未实现盈亏 = position × (entryPrice - currentPrice)
             BigDecimal currentEquity;
             if (inPosition) {
+                BigDecimal markPrice = fills.mark(currentPrice);
                 BigDecimal unrealizedPnl = positionSide == PositionSide.SHORT
-                        ? position.multiply(entryPrice.subtract(currentPrice))
-                        : position.multiply(currentPrice.subtract(entryPrice));
-                currentEquity = capital.add(marginPaid).add(unrealizedPnl);
+                        ? position.multiply(entryPrice.subtract(markPrice))
+                        : position.multiply(markPrice.subtract(entryPrice));
+                currentEquity = capital.add(marginPaid).add(unrealizedPnl).subtract(openFee).subtract(fundingPaid);
             } else {
                 currentEquity = capital;
             }
@@ -1024,10 +1142,11 @@ public class BacktestService {
                 if (sigType == SignalType.BUY) {
                     // 合约：空单反向平仓
                     if (isFutures && positionSide == PositionSide.SHORT) {
-                        BigDecimal exitVal = position.multiply(currentPrice);
-                        BigDecimal exitFee = exitVal.multiply(config.getFeeRate());
-                        BigDecimal exitPnl = position.multiply(entryPrice.subtract(currentPrice));
-                        BigDecimal exitProfit = exitPnl.subtract(exitFee);
+                        BigDecimal exitPrice = fills.exit(currentPrice, true);
+                        BigDecimal exitVal = position.multiply(exitPrice);
+                        BigDecimal exitFee = exitVal.multiply(config.getFeeRate()).add(openFee);
+                        BigDecimal exitPnl = position.multiply(entryPrice.subtract(exitPrice));
+                        BigDecimal exitProfit = exitPnl.subtract(exitFee).subtract(fundingPaid);
                         BigDecimal exitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                                 ? exitProfit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                                 : BigDecimal.ZERO;
@@ -1035,10 +1154,12 @@ public class BacktestService {
                                 .entryTime(entryTime).exitTime(currentKline.getOpenTime())
                                 .type("SHORT")
                                 .entryPrice(entryPrice.setScale(8, RoundingMode.HALF_UP))
-                                .exitPrice(currentPrice.setScale(8, RoundingMode.HALF_UP))
+                                .exitPrice(exitPrice.setScale(8, RoundingMode.HALF_UP))
                                 .quantity(position.setScale(8, RoundingMode.HALF_UP))
                                 .profit(exitProfit.setScale(2, RoundingMode.HALF_UP))
                                 .profitPercent(exitPct.setScale(2, RoundingMode.HALF_UP))
+                                .fee(exitFee.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                                 .exitReason("SIGNAL_REVERSE").build());
                         capital = capital.add(marginPaid).add(exitProfit);
                         marginPaid = BigDecimal.ZERO; position = BigDecimal.ZERO;
@@ -1056,10 +1177,11 @@ public class BacktestService {
                 else if (sigType == SignalType.SELL) {
                     // 平多
                     if (positionSide == PositionSide.LONG) {
-                        BigDecimal exitVal = position.multiply(currentPrice);
-                        BigDecimal exitFee = exitVal.multiply(config.getFeeRate());
-                        BigDecimal exitPnl = position.multiply(currentPrice.subtract(entryPrice));
-                        BigDecimal exitProfit = exitPnl.subtract(exitFee);
+                        BigDecimal exitPrice = fills.exit(currentPrice, false);
+                        BigDecimal exitVal = position.multiply(exitPrice);
+                        BigDecimal exitFee = exitVal.multiply(config.getFeeRate()).add(openFee);
+                        BigDecimal exitPnl = position.multiply(exitPrice.subtract(entryPrice));
+                        BigDecimal exitProfit = exitPnl.subtract(exitFee).subtract(fundingPaid);
                         BigDecimal exitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
                                 ? exitProfit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                                 : BigDecimal.ZERO;
@@ -1067,10 +1189,12 @@ public class BacktestService {
                                 .entryTime(entryTime).exitTime(currentKline.getOpenTime())
                                 .type("LONG")
                                 .entryPrice(entryPrice.setScale(8, RoundingMode.HALF_UP))
-                                .exitPrice(currentPrice.setScale(8, RoundingMode.HALF_UP))
+                                .exitPrice(exitPrice.setScale(8, RoundingMode.HALF_UP))
                                 .quantity(position.setScale(8, RoundingMode.HALF_UP))
                                 .profit(exitProfit.setScale(2, RoundingMode.HALF_UP))
                                 .profitPercent(exitPct.setScale(2, RoundingMode.HALF_UP))
+                                .fee(exitFee.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                                 .exitReason("SIGNAL").build());
                         capital = capital.add(marginPaid).add(exitProfit);
                         marginPaid = BigDecimal.ZERO; position = BigDecimal.ZERO;
@@ -1124,19 +1248,19 @@ public class BacktestService {
                             tradeAmount, maxTradeCapital);
                     tradeAmount = maxTradeCapital;
                 }
-                // 手续费按名义价值计算（杠杆×保证金）
-                // Bug 修复：原来 marginPaid = tradeAmount，导致平仓时"退还全部 tradeAmount"，
-                //   等同于把开仓 fee "退回"了 → 实际只扣了平仓 fee（单边），不符合双边费率语义。
-                // 修复：marginPaid = netMargin（净保证金）。这样：
-                //   开仓：capital -= tradeAmount（全部锁定）
-                //   平仓：capital += netMargin + profit（只退净保证金，openFee 永久留在了"成本"里）
-                //   净资金变化：-openFee + profit = -openFee + (pnl - closeFee) → 双边 fee 正确扣除。
-                BigDecimal openFee = tradeAmount.multiply(BigDecimal.valueOf(leverage)).multiply(config.getFeeRate());
-                BigDecimal netMargin = tradeAmount.subtract(openFee);
-                position   = netMargin.multiply(BigDecimal.valueOf(leverage)).divide(currentPrice, 8, RoundingMode.DOWN);
+                // 数量与实盘 calculateBuyQuantity 一致：资金 ×(1-费率)× 杠杆 ÷ 信号价，实盘另留 2% 余量。
+                // 整笔 tradeAmount 锁定为保证金，开仓手续费平仓时计入该笔盈亏。
+                BigDecimal notional = tradeAmount.multiply(BigDecimal.ONE.subtract(config.getFeeRate()))
+                        .multiply(BigDecimal.valueOf(leverage));
+                if (strategy.getExecutionMode() == ExecutionMode.LIVE) {
+                    notional = notional.multiply(LIVE_AMOUNT_FACTOR);
+                }
+                position   = notional.divide(currentPrice, 8, RoundingMode.DOWN);
                 capital    = capital.subtract(tradeAmount);
-                marginPaid = netMargin;
-                entryPrice = currentPrice;
+                marginPaid = tradeAmount;
+                entryPrice = fills.entry(currentPrice, openShort);
+                openFee    = position.multiply(entryPrice).multiply(config.getFeeRate());
+                fundingPaid = BigDecimal.ZERO;
                 entryTime  = currentKline.getOpenTime();
                 inPosition = true;
                 positionSide = toOpen;
@@ -1328,14 +1452,14 @@ public class BacktestService {
 
         // 如果回测结束时仍有持仓，按最后价格平仓
         if (inPosition && !klines.isEmpty()) {
-            BigDecimal lastPrice = klines.get(klines.size() - 1).getClose();
             boolean isShortEnd = positionSide == PositionSide.SHORT;
+            BigDecimal lastPrice = fills.exit(klines.get(klines.size() - 1).getClose(), isShortEnd);
             BigDecimal exitValue = position.multiply(lastPrice);
-            BigDecimal fee = exitValue.multiply(config.getFeeRate());
+            BigDecimal fee = exitValue.multiply(config.getFeeRate()).add(openFee);
             BigDecimal pnl = isShortEnd
                     ? position.multiply(entryPrice.subtract(lastPrice))
                     : position.multiply(lastPrice.subtract(entryPrice));
-            BigDecimal profit = pnl.subtract(fee);
+            BigDecimal profit = pnl.subtract(fee).subtract(fundingPaid);
             BigDecimal profitPercent = marginPaid.compareTo(BigDecimal.ZERO) > 0
                     ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
                     : BigDecimal.ZERO;
@@ -1351,6 +1475,8 @@ public class BacktestService {
                     .quantity(position.setScale(8, RoundingMode.HALF_UP))
                     .profit(profit.setScale(2, RoundingMode.HALF_UP))
                     .profitPercent(profitPercent.setScale(2, RoundingMode.HALF_UP))
+                    .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                    .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
                     .exitReason("END_OF_BACKTEST")
                     .build());
 
@@ -1449,6 +1575,10 @@ public class BacktestService {
                 .maxDrawdown(maxDrawdown.setScale(2, RoundingMode.HALF_UP))
                 .maxDrawdownDuration(maxDrawdownDuration)
                 .sharpeRatio(sharpeRatio)
+                .totalFee(trades.stream().map(TradeRecord::getFee).reduce(BigDecimal.ZERO, BigDecimal::add)
+                        .setScale(2, RoundingMode.HALF_UP))
+                .totalFunding(trades.stream().map(TradeRecord::getFunding).reduce(BigDecimal.ZERO, BigDecimal::add)
+                        .setScale(2, RoundingMode.HALF_UP))
                 .trades(trades)
                 .equityCurve(equityCurve)
                 .build();

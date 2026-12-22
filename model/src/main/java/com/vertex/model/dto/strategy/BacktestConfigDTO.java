@@ -24,11 +24,14 @@ public class BacktestConfigDTO implements Serializable {
     /** 初始资金，默认 10000 USDT */
     private BigDecimal initialCapital = new BigDecimal("10000");
 
-    /** 每次交易仓位比例 0-1，默认 1.0 (全仓) */
-    private BigDecimal positionRatio = BigDecimal.ONE;
+    /** 每次交易仓位比例 0-1，不传则取策略配置 */
+    private BigDecimal positionRatio;
 
-    /** 交易手续费率，默认 0.001 (0.1%) */
-    private BigDecimal feeRate = new BigDecimal("0.001");
+    /** 单边手续费率，不传则取策略配置 */
+    private BigDecimal feeRate;
+
+    /** 每次成交的滑点，不传默认 0.0002 (0.02%) */
+    private BigDecimal slippageRate;
 
     /**
      * 是否启用 AI 批量分析（异步执行，不阻塞回测结果返回）。

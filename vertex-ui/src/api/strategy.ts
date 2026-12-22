@@ -349,6 +349,8 @@ export interface BacktestConfigDTO {
   initialCapital?: number;
   positionRatio?: number;
   feeRate?: number;
+  /** 每次成交的滑点，如 0.0002 = 0.02% */
+  slippageRate?: number;
   /** 启用 AI 批量分析（异步执行） */
   enableAiAnalysis?: boolean;
   /** 强制重跑，忽略 RocksDB 缓存 */
@@ -365,6 +367,10 @@ export interface TradeRecord {
   quantity: string;
   profit: string;
   profitPercent: string;
+  /** 开仓 + 平仓手续费 */
+  fee?: string | null;
+  /** 资金费，正数为支出 */
+  funding?: string | null;
   /** 平仓原因：SIGNAL | STOP_LOSS | TAKE_PROFIT | MAX_BARS | INDICATOR_EXIT | END_OF_BACKTEST */
   exitReason?: string;
 }
@@ -393,6 +399,13 @@ export interface BacktestResultVO {
   maxDrawdown: string;
   maxDrawdownDuration: number;
   sharpeRatio: string;
+  totalFee?: string | null;
+  totalFunding?: string | null;
+  /** 成交价来源；SPOT_FALLBACK 表示合约数据不可用，退回现货价且未计资金费 */
+  priceSource?: 'SPOT' | 'FUTURES' | 'SPOT_FALLBACK' | null;
+  positionRatio?: string | null;
+  feeRate?: string | null;
+  slippageRate?: string | null;
   trades: TradeRecord[];
   equityCurve: EquityPoint[];
   /** 回测缓存 key（SHA256 hex），用于查询 AI 分析与进度 */
@@ -400,7 +413,7 @@ export interface BacktestResultVO {
   /** 是否命中缓存 */
   cached?: boolean | null;
   /** 缓存创建时间戳（ms, UTC） */
-  cachedAt?: number | null;
+  cachedAt?: number | string | null;
   /** AI 分析状态 */
   aiAnalysisStatus?: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | null;
 }
@@ -472,10 +485,13 @@ export const signalApi = {
     request.post('/signal/analyze', null, { params: { strategyId } }),
 };
 
+/** 首次回测合约策略需下载合约历史，长区间可能超过默认的 60 秒 */
+const BACKTEST_TIMEOUT = 300_000;
+
 /** 回测 API */
 export const backtestApi = {
   run: (config: BacktestConfigDTO): Promise<ApiResponse<BacktestResultVO>> =>
-    request.post('/backtest/run', config),
+    request.post('/backtest/run', config, { timeout: BACKTEST_TIMEOUT }),
 
   /** 快速回测 — 使用最近 N 天数据对策略做完整回测，参数与策略配置回测保持一致 */
   quick: (params: {
@@ -486,12 +502,14 @@ export const backtestApi = {
     feeRate?: number;
   }): Promise<ApiResponse<BacktestResultVO>> =>
     request.post('/backtest/quick', null, {
+      timeout: BACKTEST_TIMEOUT,
       params: {
         strategyId: params.strategyId,
         days: params.days ?? 30,
         initialCapital: params.initialCapital ?? 10000,
-        positionRatio: params.positionRatio ?? 1,
-        feeRate: params.feeRate ?? 0.001,
+        // 不传则由后端取策略配置
+        positionRatio: params.positionRatio,
+        feeRate: params.feeRate,
       },
     }),
 };

@@ -1844,6 +1844,8 @@ export const StrategyConfig = () => {
         <BacktestPanel
           strategyId={backtestStrategy.id}
           strategyName={backtestStrategy.name}
+          defaultPositionRatio={backtestStrategy.positionRatio}
+          defaultFeeRate={backtestStrategy.feeRate}
           visible={backtestVisible}
           onClose={() => setBacktestVisible(false)}
         />

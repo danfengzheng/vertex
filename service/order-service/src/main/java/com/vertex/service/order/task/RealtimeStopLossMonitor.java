@@ -21,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 /**
- * 行情推送驱动的实时止损。
+ * 行情推送驱动的实时止损止盈（止损优先）。
  * <p>
  * 行情线程只把推送合并进 {@link #pending}，由止损专用线程取出检查；即使该线程正忙于平仓，
  * 期间的最高/最低价也会保留到下一次检查。
@@ -29,7 +29,7 @@ import java.util.stream.Collectors;
  * <p>
  * 交易所约 2 秒推一次 K 线，两次推送之间的插针不会体现在最新价上，但会抬高（压低）K 线的
  * high（low）。因此与上一次推送比较：high 变大，说明新高出现在这段时间内。
- * 只有持仓和止损价在这段时间开始前就已生效，才用这个极值判断，
+ * 只有持仓和止损止盈价在这段时间开始前就已生效，才用这个极值判断，
  * 避免用开仓前或止损移动前的价格误触发；否则只看最新价。
  * </p>
  */
@@ -41,6 +41,7 @@ public class RealtimeStopLossMonitor {
 
     private final PositionManagementService positionManagementService;
     private final StopLossChecker stopLossChecker;
+    private final TakeProfitChecker takeProfitChecker;
     private final TradingProperties tradingProperties;
 
     /** 某根 K 线上一次推送时的状态 */
@@ -53,21 +54,32 @@ public class RealtimeStopLossMonitor {
         }
     }
 
-    /** 持仓当前的止损价，以及首次观察到它生效的时间 */
-    private record Armed(BigDecimal stopLoss, BigDecimal superTrendStopLoss, long since) {
-        boolean sameStops(Position p) {
-            return same(stopLoss, p.getStopLoss()) && same(superTrendStopLoss, p.getSuperTrendStopLoss());
-        }
+    /** 持仓当前的一组触发价，以及首次观察到它生效的时间 */
+    private record Armed<T>(T levels, long since) {}
 
-        private static boolean same(BigDecimal a, BigDecimal b) {
-            return a == null ? b == null : b != null && a.compareTo(b) == 0;
+    private record Stops(BigDecimal stopLoss, BigDecimal superTrendStopLoss) {
+        static Stops of(Position p) {
+            return new Stops(normalize(p.getStopLoss()), normalize(p.getSuperTrendStopLoss()));
         }
+    }
+
+    private record Target(BigDecimal takeProfit, Integer stage) {
+        static Target of(Position p) {
+            return new Target(normalize(p.getTakeProfit()), p.getTakeProfitStage());
+        }
+    }
+
+    /** 去掉末尾的 0，使数值相等的价格 equals 也相等 */
+    private static BigDecimal normalize(BigDecimal v) {
+        return v == null ? null : v.stripTrailingZeros();
     }
 
     private final Map<String, Bar> bars = new ConcurrentHashMap<>();
     private final Map<String, Tick> pending = new ConcurrentHashMap<>();
     /** 仅止损专用线程访问 */
-    private final Map<Long, Armed> armed = new HashMap<>();
+    private final Map<Long, Armed<Stops>> armedStops = new HashMap<>();
+    /** 仅止损专用线程访问；与止损分开记录，移动止损不影响止盈的极值判断 */
+    private final Map<Long, Armed<Target>> armedTargets = new HashMap<>();
 
     /** 在行情 IO 线程上执行：只做内存合并，且不向行情链路抛异常 */
     @EventListener
@@ -116,7 +128,8 @@ public class RealtimeStopLossMonitor {
 
     void process(List<Position> openPositions, long loadedAt) {
         Set<Long> openIds = openPositions.stream().map(Position::getId).collect(Collectors.toSet());
-        armed.keySet().retainAll(openIds);
+        armedStops.keySet().retainAll(openIds);
+        armedTargets.keySet().retainAll(openIds);
 
         Map<String, Tick> ticks = new HashMap<>();
         for (String k : pending.keySet()) {
@@ -125,24 +138,33 @@ public class RealtimeStopLossMonitor {
         }
 
         for (Position position : openPositions) {
-            Armed a = armed.get(position.getId());
-            if (a == null || !a.sameStops(position)) {
-                a = new Armed(position.getStopLoss(), position.getSuperTrendStopLoss(), loadedAt);
-                armed.put(position.getId(), a);
-            }
+            long stopsSince = armedSince(armedStops, position.getId(), Stops.of(position), loadedAt);
+            long targetSince = armedSince(armedTargets, position.getId(), Target.of(position), loadedAt);
             Tick tick = ticks.get(key(position.getExchange(), position.getSymbol()));
             if (tick == null) continue;
 
-            BigDecimal worst = tick.price();
-            if (tick.since() - a.since() >= 0) {
-                worst = position.getSide() == PositionSide.SHORT ? tick.high() : tick.low();
-            }
+            boolean isShort = position.getSide() == PositionSide.SHORT;
+            BigDecimal price = tick.price();
+            BigDecimal worst = tick.since() - stopsSince < 0 ? price : isShort ? tick.high() : tick.low();
+            BigDecimal best = tick.since() - targetSince < 0 ? price : isShort ? tick.low() : tick.high();
             try {
-                stopLossChecker.checkStops(position, tick.price(), worst);
+                if (!stopLossChecker.checkStops(position, price, worst)) {
+                    takeProfitChecker.checkTakeProfit(position, price, best);
+                }
             } catch (Exception e) {
                 log.error("[Realtime SL] Error checking position {}: {}", position.getId(), e.getMessage(), e);
             }
         }
+    }
+
+    /** 触发价与上次相同则沿用原生效时间，否则从 loadedAt 起重新计时 */
+    private static <T> long armedSince(Map<Long, Armed<T>> armed, Long positionId, T levels, long loadedAt) {
+        Armed<T> a = armed.get(positionId);
+        if (a == null || !a.levels().equals(levels)) {
+            a = new Armed<>(levels, loadedAt);
+            armed.put(positionId, a);
+        }
+        return a.since();
     }
 
     private static String key(String exchange, String symbol) {

@@ -43,29 +43,27 @@ public class BacktestController {
             @RequestParam(defaultValue = "30") Integer days,
             @RequestParam(required = false) BigDecimal initialCapital,
             @RequestParam(required = false) BigDecimal positionRatio,
-            @RequestParam(required = false) BigDecimal feeRate) {
+            @RequestParam(required = false) BigDecimal feeRate,
+            @RequestParam(required = false) BigDecimal slippageRate) {
         long endTime = System.currentTimeMillis();
         long startTime = endTime - (long) days * 24 * 60 * 60 * 1000;
-
-        // 从策略配置读取默认值，参数传入的值优先
-        Strategy strategy = strategyMapper.selectById(strategyId);
-        BigDecimal defaultFeeRate = new BigDecimal("0.001");
-        BigDecimal defaultRatio = BigDecimal.ONE;
-        BigDecimal defaultCapital = new BigDecimal("10000");
-        if (strategy != null) {
-            if (strategy.getFeeRate() != null) defaultFeeRate = strategy.getFeeRate();
-            if (strategy.getPositionRatio() != null) defaultRatio = strategy.getPositionRatio();
-            if (strategy.getInitialCapital() != null) defaultCapital = strategy.getInitialCapital();
-        }
 
         BacktestConfigDTO config = new BacktestConfigDTO();
         config.setStrategyId(strategyId);
         config.setStartTime(startTime);
         config.setEndTime(endTime);
-        config.setInitialCapital(initialCapital != null ? initialCapital : defaultCapital);
-        config.setPositionRatio(positionRatio != null ? positionRatio : defaultRatio);
-        config.setFeeRate(feeRate != null ? feeRate : defaultFeeRate);
+        config.setInitialCapital(resolveCapital(strategyId, initialCapital));
+        config.setPositionRatio(positionRatio);
+        config.setFeeRate(feeRate);
+        config.setSlippageRate(slippageRate);
 
         return Result.success(backtestService.runBacktest(config));
+    }
+
+    private BigDecimal resolveCapital(Long strategyId, BigDecimal requested) {
+        if (requested != null) return requested;
+        Strategy strategy = strategyMapper.selectById(strategyId);
+        return strategy != null && strategy.getInitialCapital() != null
+                ? strategy.getInitialCapital() : new BigDecimal("10000");
     }
 }

@@ -60,6 +60,20 @@ public class BacktestResultVO implements Serializable {
     /** 夏普比率 */
     private BigDecimal sharpeRatio;
 
+    /** 手续费合计（开仓 + 平仓） */
+    private BigDecimal totalFee;
+
+    /** 资金费合计，正数为支出 */
+    private BigDecimal totalFunding;
+
+    /** 成交价来源：SPOT 现货策略；FUTURES 合约价；SPOT_FALLBACK 合约数据不可用，退回现货价且未计资金费 */
+    private String priceSource;
+
+    /** 本次实际使用的仓位比例、单边手续费率和滑点 */
+    private BigDecimal positionRatio;
+    private BigDecimal feeRate;
+    private BigDecimal slippageRate;
+
     /** 交易记录列表 */
     private List<TradeRecord> trades;
 
@@ -95,8 +109,13 @@ public class BacktestResultVO implements Serializable {
         private BigDecimal entryPrice;
         private BigDecimal exitPrice;
         private BigDecimal quantity;
+        /** 净盈亏：已扣开平仓手续费和资金费 */
         private BigDecimal profit;
         private BigDecimal profitPercent;
+        /** 开仓 + 平仓手续费 */
+        private BigDecimal fee;
+        /** 资金费，正数为支出 */
+        private BigDecimal funding;
         /** 平仓原因：SIGNAL | STOP_LOSS | TAKE_PROFIT | END_OF_BACKTEST */
         private String exitReason;
     }

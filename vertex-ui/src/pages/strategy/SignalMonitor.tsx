@@ -395,7 +395,7 @@ export const SignalMonitor = () => {
   const handleQuickBacktest = async (sid: string, sName: string, days: number) => {
     setQuickBacktestLoading(sid);
     try {
-      const response = await backtestApi.quick({ strategyId: sid, days, initialCapital: 10000, positionRatio: 1, feeRate: 0.001 });
+      const response = await backtestApi.quick({ strategyId: sid, days, initialCapital: 10000 });
       if (response.code === 200) {
         setQuickBacktestResult(response.data);
         setQuickBacktestStrategy(sName);

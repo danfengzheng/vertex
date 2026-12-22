@@ -23,11 +23,14 @@ public class TradingProperties {
     /** 止盈止损轮询间隔（毫秒），同时也是平仓未成功时的最短重试间隔 */
     private long slTpCheckInterval = 10_000;
 
-    /** 是否启用行情推送驱动的实时止损；关闭后仅靠轮询 */
+    /** 是否启用行情推送驱动的实时止损止盈；关闭后仅靠轮询 */
     private boolean realtimeStopEnabled = true;
 
-    /** 实时止损处理推送行情的间隔（毫秒），即收到行情后的最大检查延迟 */
+    /** 实时止损止盈处理推送行情的间隔（毫秒），即收到行情后的最大检查延迟 */
     private long realtimeStopInterval = 500;
+
+    /** 两次推送之间触及止盈价后又回落时，最新价距止盈价不超过此百分比才平仓（0.1 = 0.1%） */
+    private java.math.BigDecimal realtimeTpMaxPullbackPct = new java.math.BigDecimal("0.1");
 
     /** 币安配置 */
     private Binance binance = new Binance();
