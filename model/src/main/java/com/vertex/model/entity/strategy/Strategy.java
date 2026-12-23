@@ -43,7 +43,13 @@ public class Strategy extends BaseEntity {
     @TableField("`interval`")
     private KLineInterval interval;
 
-    /** 指标配置 JSON (List<StrategyIndicatorConfig>) */
+    /**
+     * 策略类型 SIGNAL / TARGET，数据库默认 SIGNAL；null（内存中的旧对象）按 SIGNAL 处理。
+     * TARGET 为 4h 通道档位策略（慢腿），不使用指标配置。
+     */
+    private StrategyType strategyType;
+
+    /** 指标配置 JSON (List<StrategyIndicatorConfig>)，TARGET 策略固定存 [] */
     private String indicatorConfigs;
 
     /** 出场指标配置 JSON (List<StrategyIndicatorConfig>)，为空时不启用指标出场 */

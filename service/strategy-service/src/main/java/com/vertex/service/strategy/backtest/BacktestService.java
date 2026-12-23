@@ -51,9 +51,9 @@ import java.util.*;
 public class BacktestService {
 
     /** 成交价来源：现货策略 / 合约价 / 应为合约但数据不可用而退回现货价 */
-    static final String SOURCE_SPOT = "SPOT";
-    static final String SOURCE_FUTURES = "FUTURES";
-    static final String SOURCE_SPOT_FALLBACK = "SPOT_FALLBACK";
+    static final String SOURCE_SPOT = BacktestFuturesData.SOURCE_SPOT;
+    static final String SOURCE_FUTURES = BacktestFuturesData.SOURCE_FUTURES;
+    static final String SOURCE_SPOT_FALLBACK = BacktestFuturesData.SOURCE_SPOT_FALLBACK;
 
     /** 与实盘 TradeExecutionService 下单时预留的余量一致 */
     private static final BigDecimal LIVE_AMOUNT_FACTOR = new BigDecimal("0.98");
@@ -98,10 +98,27 @@ public class BacktestService {
      * </p>
      */
     public BacktestResultVO runBacktest(BacktestConfigDTO config) {
+        return runBacktest(config, true);
+    }
+
+    /**
+     * 无缓存回测：供合并回测等内部重放使用，不读取也不写入缓存、不触发 AI 分析。
+     * 交易模拟逻辑与 {@link #runBacktest(BacktestConfigDTO)} 完全一致。
+     */
+    BacktestResultVO runBacktestUncached(BacktestConfigDTO config) {
+        return runBacktest(config, false);
+    }
+
+    private BacktestResultVO runBacktest(BacktestConfigDTO config, boolean useCache) {
         // 1. 加载策略
         Strategy strategy = strategyMapper.selectById(config.getStrategyId());
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
+        }
+        if (com.vertex.model.entity.strategy.StrategyType.isTarget(strategy.getStrategyType())) {
+            // TARGET 策略没有指标，不能按信号回测
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(),
+                    "TARGET 策略不支持指标回测，请使用目标档位回测接口（POST /admin/backtest/target）");
         }
         applyDefaults(config, strategy);
 
@@ -109,7 +126,7 @@ public class BacktestService {
         // 只要 aiAnalysisStore 注册了就启用缓存（不依赖 AI 服务）。
         String cacheKey = null;
         boolean forceRefresh = Boolean.TRUE.equals(config.getForceRefresh());
-        if (aiAnalysisStore != null) {
+        if (useCache && aiAnalysisStore != null) {
             cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config));
             if (!forceRefresh) {
                 BacktestResultVO cached = aiAnalysisStore.getBacktestResult(cacheKey);
@@ -246,7 +263,7 @@ public class BacktestService {
         }
 
         // 3. 执行模拟交易
-        FuturesData futures = loadFuturesData(strategy, config, mainKlines);
+        BacktestFuturesData.FuturesData futures = loadFuturesData(strategy, config, mainKlines);
         BacktestFills fills = new BacktestFills(config.getSlippageRate(), futures.closes(), futures.funding(),
                 mainIntervalMillis);
         BacktestResultVO result = simulateTrades(strategy, indicatorConfigs, exitConfigs,
@@ -257,7 +274,7 @@ public class BacktestService {
         result.setSlippageRate(config.getSlippageRate());
 
         // ── 缓存写入 + 异步 AI 批量分析 ───────────────────────────────
-        if (aiAnalysisStore != null && cacheKey != null) {
+        if (useCache && aiAnalysisStore != null && cacheKey != null) {
             result.setCacheKey(cacheKey);
             result.setCached(Boolean.FALSE);
             result.setCachedAt(System.currentTimeMillis());
@@ -325,39 +342,11 @@ public class BacktestService {
         return k.getOpenTime() + ":" + (k.getClose() == null ? "" : k.getClose().stripTrailingZeros().toPlainString());
     }
 
-    private record FuturesData(String source, Map<Long, BigDecimal> closes, NavigableMap<Long, BigDecimal> funding) {
-        static FuturesData spot(String source) {
-            return new FuturesData(source, Map.of(), Collections.emptyNavigableMap());
-        }
-    }
-
     /** 合约策略加载合约收盘价和资金费率；不可用时退回现货价，并在结果中标明 */
-    private FuturesData loadFuturesData(Strategy strategy, BacktestConfigDTO config, List<KLine> mainKlines) {
-        if (!isFutures(strategy)) return FuturesData.spot(SOURCE_SPOT);
-        if (futuresHistoryClient == null || !"binance".equalsIgnoreCase(strategy.getExchange())) {
-            return FuturesData.spot(SOURCE_SPOT_FALLBACK);
-        }
-        List<Long> openTimes = mainKlines.stream()
-                .filter(k -> k.getOpenTime() >= config.getStartTime() && !Boolean.FALSE.equals(k.getClosed()))
-                .map(KLine::getOpenTime).toList();
-        if (openTimes.isEmpty()) return FuturesData.spot(SOURCE_SPOT_FALLBACK);
-        try {
-            Map<Long, BigDecimal> closes = futuresHistoryClient.closes(
-                    strategy.getSymbol(), strategy.getInterval(), openTimes);
-            long missing = openTimes.stream().filter(t -> !closes.containsKey(t)).count();
-            // 首根缺失时没有可沿用的价差；最近一两根可能尚未收盘，不算缺失
-            if (!closes.containsKey(openTimes.get(0)) || missing > Math.max(2, openTimes.size() / 100)) {
-                log.warn("[Backtest] futures K-lines incomplete: symbol={} missing={}/{}",
-                        strategy.getSymbol(), missing, openTimes.size());
-                return FuturesData.spot(SOURCE_SPOT_FALLBACK);
-            }
-            return new FuturesData(SOURCE_FUTURES, closes, futuresHistoryClient.fundingRates(strategy.getSymbol(),
-                    config.getStartTime(), openTimes.get(openTimes.size() - 1) + strategy.getInterval().getMillis()));
-        } catch (Exception e) {
-            log.warn("[Backtest] futures data unavailable, using spot prices: symbol={} err={}",
-                    strategy.getSymbol(), e.getMessage());
-            return FuturesData.spot(SOURCE_SPOT_FALLBACK);
-        }
+    private BacktestFuturesData.FuturesData loadFuturesData(Strategy strategy, BacktestConfigDTO config,
+                                                            List<KLine> mainKlines) {
+        return BacktestFuturesData.load(futuresHistoryClient, isFutures(strategy), strategy.getExchange(),
+                strategy.getSymbol(), strategy.getInterval(), config.getStartTime(), mainKlines);
     }
 
     /**

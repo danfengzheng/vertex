@@ -29,4 +29,7 @@ dependencies {
 
     // 测试
     testImplementation libs.spring.boot.starter.test
+    // 仅测试使用：历史回放需要同时使用真实的 TargetPositionService（order-service）和 TargetBacktestService
+    testImplementation project(':service:order-service')
+    testImplementation(testFixtures(project(':service:order-service')))
 }

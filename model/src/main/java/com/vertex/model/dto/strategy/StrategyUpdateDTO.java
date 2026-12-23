@@ -1,6 +1,7 @@
 package com.vertex.model.dto.strategy;
 
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.MarginType;
 import com.vertex.model.entity.trading.PositionSizing;
@@ -25,6 +26,10 @@ public class StrategyUpdateDTO {
     private String exchange;
     private String symbol;
     private KLineInterval interval;
+
+    /** 策略类型 SIGNAL / TARGET，null=不修改；有持仓时不能改类型 */
+    private StrategyType strategyType;
+
     private List<StrategyIndicatorConfig> indicatorConfigs;
 
     /** 出场指标配置（可选，传空列表表示清除出场指标配置） */

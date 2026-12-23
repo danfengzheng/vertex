@@ -108,4 +108,21 @@ public interface ITradeExecutionListener {
     default void onEmaTrailStopUpdate(Strategy strategy, java.math.BigDecimal minEma, java.math.BigDecimal maxEma) {
         // 默认空实现：未启用交易时无需处理
     }
+
+    /**
+     * TARGET（4h 通道档位）策略：把还没处理的 4h K 线及其档数交给订单服务。
+     * <p>
+     * 由策略服务在每次发现未处理的已收盘 4h K 线时调用（4h 收盘事件、每分钟补偿、启动补跑）。
+     * 列表按时间升序，只包含 {@code stg_target_state.last_bar_time} 之后的 K 线。
+     * 订单服务按顺序处理：中间各根只用来推进止损锁定/解锁状态，只按最后一根的档数调仓一次。
+     * 订单服务处理成功后才会推进 last_bar_time；未成功时策略服务下次会重新提交相同的 K 线。
+     * 未启用交易时为默认空实现，策略服务不会因此报错。
+     * </p>
+     *
+     * @param strategy TARGET 策略
+     * @param levels   未处理的 4h K 线及档数（升序，非空）
+     */
+    default void onTargetLevels(Strategy strategy, List<TargetBarLevel> levels) {
+        // 默认空实现：未启用交易时无需处理
+    }
 }

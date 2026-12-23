@@ -1,12 +1,12 @@
 package com.vertex.model.dto.strategy;
 
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.MarginType;
 import com.vertex.model.entity.trading.PositionSizing;
 import com.vertex.model.entity.trading.TradeMode;
 import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import lombok.Data;
 
@@ -33,7 +33,13 @@ public class StrategyCreateDTO {
     @NotNull(message = "K线周期不能为空")
     private KLineInterval interval;
 
-    @NotEmpty(message = "指标配置不能为空")
+    /** 策略类型 SIGNAL / TARGET，不传按 SIGNAL */
+    private StrategyType strategyType;
+
+    /**
+     * 指标配置。SIGNAL 策略必填（由 StrategyServiceImpl 校验，报“指标配置不能为空”）；
+     * TARGET 策略不使用指标，存 []。
+     */
     private List<StrategyIndicatorConfig> indicatorConfigs;
 
     /** 出场指标配置（可选，为空则仅使用止损止盈方式平仓） */

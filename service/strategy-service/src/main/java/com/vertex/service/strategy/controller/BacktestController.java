@@ -2,9 +2,14 @@ package com.vertex.service.strategy.controller;
 
 import com.vertex.web.response.Result;
 import com.vertex.model.dto.strategy.BacktestConfigDTO;
+import com.vertex.model.dto.strategy.CombinedBacktestConfigDTO;
+import com.vertex.model.dto.strategy.TargetBacktestConfigDTO;
 import com.vertex.model.vo.strategy.BacktestResultVO;
+import com.vertex.model.vo.strategy.CombinedBacktestResultVO;
+import com.vertex.model.vo.strategy.TargetBacktestResultVO;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.service.strategy.backtest.BacktestService;
+import com.vertex.service.strategy.backtest.TargetBacktestService;
 import com.vertex.service.strategy.mapper.StrategyMapper;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -26,6 +31,7 @@ import com.vertex.common.core.annotation.RequiresPermission;
 public class BacktestController {
 
     private final BacktestService backtestService;
+    private final TargetBacktestService targetBacktestService;
     private final StrategyMapper strategyMapper;
 
     @RequiresPermission("strategy:config")
@@ -58,6 +64,20 @@ public class BacktestController {
         config.setSlippageRate(slippageRate);
 
         return Result.success(backtestService.runBacktest(config));
+    }
+
+    @RequiresPermission("strategy:config")
+    @PostMapping("/target")
+    @Operation(summary = "慢腿回测 - 4h 通道档位")
+    public Result<TargetBacktestResultVO> runTargetBacktest(@RequestBody @Validated TargetBacktestConfigDTO config) {
+        return Result.success(targetBacktestService.runTargetBacktest(config));
+    }
+
+    @RequiresPermission("strategy:config")
+    @PostMapping("/combined")
+    @Operation(summary = "合并回测 - 快慢两腿共用权益")
+    public Result<CombinedBacktestResultVO> runCombinedBacktest(@RequestBody @Validated CombinedBacktestConfigDTO config) {
+        return Result.success(targetBacktestService.runCombinedBacktest(config));
     }
 
     private BigDecimal resolveCapital(Long strategyId, BigDecimal requested) {

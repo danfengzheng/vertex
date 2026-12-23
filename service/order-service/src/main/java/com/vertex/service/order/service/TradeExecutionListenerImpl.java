@@ -1,6 +1,7 @@
 package com.vertex.service.order.service;
 
 import com.vertex.api.trading.ITradeExecutionListener;
+import com.vertex.api.trading.TargetBarLevel;
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.strategy.Signal;
 import com.vertex.model.entity.strategy.SignalType;
@@ -84,6 +85,15 @@ public class TradeExecutionListenerImpl implements ITradeExecutionListener {
             tradeExecutionService.updateEmaTrailStopLoss(strategy, minEma, maxEma);
         } catch (Exception e) {
             log.error("EMA_TRAIL stop update failed for strategy [{}]: {}", strategy.getName(), e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public void onTargetLevels(Strategy strategy, List<TargetBarLevel> levels) {
+        try {
+            tradeExecutionService.executeTargetLevels(strategy, levels);
+        } catch (Exception e) {
+            log.error("Target rebalance failed for strategy [{}]: {}", strategy.getName(), e.getMessage(), e);
         }
     }
 }

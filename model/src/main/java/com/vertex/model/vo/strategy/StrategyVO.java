@@ -2,6 +2,7 @@ package com.vertex.model.vo.strategy;
 
 import com.vertex.model.dto.strategy.StrategyIndicatorConfig;
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.MarginType;
 import com.vertex.model.entity.trading.PositionSizing;
@@ -31,6 +32,8 @@ public class StrategyVO implements Serializable {
     private String exchange;
     private String symbol;
     private KLineInterval interval;
+    /** 策略类型 SIGNAL / TARGET */
+    private StrategyType strategyType;
     private List<StrategyIndicatorConfig> indicatorConfigs;
     /** 出场指标配置 */
     private List<StrategyIndicatorConfig> exitIndicatorConfigs;

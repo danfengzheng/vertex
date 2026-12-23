@@ -10,6 +10,7 @@ import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.Signal;
 import com.vertex.model.entity.strategy.SignalType;
 import com.vertex.model.entity.strategy.Strategy;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.service.quote.store.KLineStore;
 import com.vertex.service.strategy.config.StrategyProperties;
 import com.vertex.model.entity.strategy.IndicatorType;
@@ -17,6 +18,7 @@ import com.vertex.service.strategy.indicator.IndicatorResult;
 import com.vertex.service.strategy.mapper.SignalMapper;
 import com.vertex.service.strategy.mapper.StrategyMapper;
 import com.vertex.service.strategy.store.SignalStore;
+import com.vertex.service.strategy.target.TargetStrategyProcessor;
 import com.vertex.api.trading.ITradeExecutionListener;
 import com.vertex.service.strategy.ai.AiAnalysisService;
 import com.vertex.service.strategy.notify.CompositeSignalNotifier;
@@ -49,6 +51,9 @@ public class StrategyEngineService {
     private final SignalGenerator signalGenerator;
     private final IndicatorCalculationEngine indicatorEngine;
     private final StrategyProperties properties;
+
+    /** TARGET（4h 通道档位）策略的计算与分发，不走下面的指标、投票和出场流程 */
+    private final TargetStrategyProcessor targetStrategyProcessor;
 
     /** 信号推送服务（可选依赖，WebSocket 未配置时为 null） */
     @Autowired(required = false)
@@ -123,6 +128,11 @@ public class StrategyEngineService {
 
         for (Strategy strategy : strategies) {
             try {
+                if (StrategyType.isTarget(strategy.getStrategyType())) {
+                    // TARGET 策略：按 4h 档数调仓，不进入指标、投票、出场和移动止损流程，不写普通信号
+                    targetStrategyProcessor.process(strategy);
+                    continue;
+                }
                 List<StrategyIndicatorConfig> configs = parseConfigs(strategy);
                 Set<KLineInterval> usedIntervals = collectAllIntervals(strategy, configs);
                 // 仅当更新的 interval 是该策略用到的周期之一时才执行
@@ -159,6 +169,11 @@ public class StrategyEngineService {
      *                            设置此值可防止 @Async 延迟导致的窗口漂移。
      */
     private void runStrategy(Strategy strategy, Long triggeringKlineTime) {
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            // 手动触发的 TARGET 策略同样只走档位调仓
+            targetStrategyProcessor.process(strategy);
+            return;
+        }
         // 应用层 per-strategy 锁：tryLock 方式，防止同一策略被并发评估产生重复信号与双重交易。
         // 自动触发时（triggeringKlineTime != null）直接跳过；手动触发（null）也适用。
         ReentrantLock runLock = strategyRunLocks.computeIfAbsent(strategy.getId(), id -> new ReentrantLock(true));

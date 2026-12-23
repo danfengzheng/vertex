@@ -5,6 +5,7 @@ import com.alibaba.fastjson2.JSON;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.vertex.api.strategy.IStrategyService;
+import com.vertex.api.trading.IExchangeAccountService;
 import com.vertex.api.trading.IPositionService;
 import com.vertex.common.core.context.UserContext;
 import com.vertex.common.core.exception.BizException;
@@ -18,7 +19,13 @@ import com.vertex.model.dto.strategy.StrategyUpdateDTO;
 import com.vertex.model.entity.strategy.IndicatorType;
 import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.Strategy;
+import com.vertex.model.entity.strategy.StrategyType;
+import com.vertex.model.entity.trading.ExecutionMode;
+import com.vertex.model.entity.trading.PositionSizing;
+import com.vertex.model.entity.trading.MarketType;
+import com.vertex.model.entity.trading.TradeMode;
 import com.vertex.model.vo.strategy.StrategyVO;
+import com.vertex.model.vo.trading.ExchangeAccountVO;
 import com.vertex.service.quote.source.QuoteDataSource;
 import com.vertex.service.strategy.mapper.StrategyMapper;
 import com.vertex.service.strategy.service.StrategyDataWarmupService;
@@ -28,6 +35,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.math.BigDecimal;
 import java.util.*;
 
 /**
@@ -43,6 +51,8 @@ public class StrategyServiceImpl implements IStrategyService {
     private final StrategyDataWarmupService dataWarmupService;
     /** 交易模块可能未启用，按需获取 */
     private final ObjectProvider<IPositionService> positionService;
+    /** 交易所账户服务：校验 TARGET 策略关联的是合约账户时使用（交易模块未启用时取不到） */
+    private final ObjectProvider<IExchangeAccountService> accountServiceProvider;
 
     @Override
     public Long create(StrategyCreateDTO dto) {
@@ -54,13 +64,27 @@ public class StrategyServiceImpl implements IStrategyService {
             throw new BizException(GlobalError.STRATEGY_ALREADY_EXISTS);
         }
 
+        StrategyType strategyType = StrategyType.normalize(dto.getStrategyType());
+        if (strategyType == StrategyType.SIGNAL
+                && (dto.getIndicatorConfigs() == null || dto.getIndicatorConfigs().isEmpty())) {
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(), "指标配置不能为空");
+        }
+
         Strategy strategy = new Strategy();
         strategy.setName(dto.getName());
         strategy.setDescription(dto.getDescription());
         strategy.setExchange(dto.getExchange());
         strategy.setSymbol(dto.getSymbol());
         strategy.setInterval(dto.getInterval());
-        strategy.setIndicatorConfigs(JSON.toJSONString(dto.getIndicatorConfigs()));
+        strategy.setStrategyType(strategyType);
+        // TARGET 策略不使用指标，indicator_configs 固定存 []
+        strategy.setIndicatorConfigs(strategyType == StrategyType.TARGET
+                ? "[]" : JSON.toJSONString(dto.getIndicatorConfigs()));
+        // TARGET 按杠杆计算数量；SIGNAL 策略保持原样（创建时不读取这两个字段）
+        if (strategyType == StrategyType.TARGET) {
+            strategy.setLeverage(dto.getLeverage());
+            strategy.setMarginType(dto.getMarginType());
+        }
         strategy.setExitIndicatorConfigs(dto.getExitIndicatorConfigs() != null && !dto.getExitIndicatorConfigs().isEmpty()
                 ? JSON.toJSONString(dto.getExitIndicatorConfigs()) : null);
         strategy.setMaxHoldingBars(dto.getMaxHoldingBars());
@@ -103,6 +127,9 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setTakeProfitSize3(dto.getTakeProfitSize3());
         strategy.setMoveStopToBreakevenAfterStage(dto.getMoveStopToBreakevenAfterStage());
         validateStagedTakeProfit(strategy);
+        if (strategyType == StrategyType.TARGET) {
+            validateTargetStrategy(strategy);
+        }
         strategyMapper.insert(strategy);
         return strategy.getId();
     }
@@ -128,11 +155,21 @@ public class StrategyServiceImpl implements IStrategyService {
 
         rejectIfTradingTargetChangedWithOpenPosition(strategy, dto);
 
+        // 策略类型：传 null 不修改。改成 TARGET 后指标配置固定为 []；改回 SIGNAL 必须同时给出指标配置
+        StrategyType newType = dto.getStrategyType() != null
+                ? dto.getStrategyType() : StrategyType.normalize(strategy.getStrategyType());
+        if (newType == StrategyType.SIGNAL && StrategyType.isTarget(strategy.getStrategyType())
+                && (dto.getIndicatorConfigs() == null || dto.getIndicatorConfigs().isEmpty())) {
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(), "改回 SIGNAL 策略时指标配置不能为空");
+        }
+        strategy.setStrategyType(newType);
         if (dto.getDescription() != null) strategy.setDescription(dto.getDescription());
         if (dto.getExchange() != null) strategy.setExchange(dto.getExchange());
         if (dto.getSymbol() != null) strategy.setSymbol(dto.getSymbol());
         if (dto.getInterval() != null) strategy.setInterval(dto.getInterval());
-        if (dto.getIndicatorConfigs() != null && !dto.getIndicatorConfigs().isEmpty()) {
+        if (newType == StrategyType.TARGET) {
+            strategy.setIndicatorConfigs("[]");
+        } else if (dto.getIndicatorConfigs() != null && !dto.getIndicatorConfigs().isEmpty()) {
             strategy.setIndicatorConfigs(JSON.toJSONString(dto.getIndicatorConfigs()));
         }
         // 交易配置
@@ -192,18 +229,29 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setEmaTrailBufferPct(dto.getEmaTrailBufferPct());
         strategy.setEmaTrailingEnabled(dto.getEmaTrailingEnabled());
 
+        if (newType == StrategyType.TARGET) {
+            // TARGET 的全部约束按修改后的配置重新校验（包括不能改成 LIVE）
+            validateTargetStrategy(strategy);
+        }
+
         strategyMapper.updateById(strategy);
     }
 
     /** 持仓按账户、交易所、交易对查找；持仓期间修改这些字段会让旧仓失去策略管理 */
     private void rejectIfTradingTargetChangedWithOpenPosition(Strategy current, StrategyUpdateDTO dto) {
-        boolean changed = isChanged(current.getExecutionMode(), dto.getExecutionMode())
+        boolean typeChanged = isChanged(StrategyType.normalize(current.getStrategyType()), dto.getStrategyType());
+        boolean changed = typeChanged
+                || isChanged(current.getExecutionMode(), dto.getExecutionMode())
                 || isChanged(current.getAccountId(), dto.getAccountId())
                 || isChanged(current.getExchange(), dto.getExchange())
                 || isChanged(current.getSymbol(), dto.getSymbol());
         if (!changed) return;
         IPositionService service = positionService.getIfAvailable();
         if (service != null && service.hasOpenPosition(current.getId())) {
+            if (typeChanged) {
+                throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION.getCode(),
+                        "策略有未平仓持仓，不能修改策略类型，请先平仓");
+            }
             throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION);
         }
     }
@@ -251,6 +299,7 @@ public class StrategyServiceImpl implements IStrategyService {
         copy.setExchange(source.getExchange());
         copy.setSymbol(source.getSymbol());
         copy.setInterval(source.getInterval());
+        copy.setStrategyType(StrategyType.normalize(source.getStrategyType()));
         copy.setIndicatorConfigs(source.getIndicatorConfigs());
         copy.setExitIndicatorConfigs(source.getExitIndicatorConfigs());
         copy.setMaxHoldingBars(source.getMaxHoldingBars());
@@ -352,6 +401,10 @@ public class StrategyServiceImpl implements IStrategyService {
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
         }
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            // 启用前再校验一次（包括 TARGET 不允许 LIVE）
+            validateTargetStrategy(strategy);
+        }
         strategy.setEnabled(1);
         strategyMapper.updateById(strategy);
 
@@ -415,6 +468,10 @@ public class StrategyServiceImpl implements IStrategyService {
     private Set<KLineInterval> collectAllIntervals(Strategy strategy) {
         Set<KLineInterval> intervals = new HashSet<>();
         intervals.add(strategy.getInterval()); // 始终包含默认周期
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            // TARGET 策略只订阅 4h，没有指标周期
+            return intervals;
+        }
         List<StrategyIndicatorConfig> configs = JSON.parseArray(
                 strategy.getIndicatorConfigs(), StrategyIndicatorConfig.class);
         if (configs != null) {
@@ -443,6 +500,9 @@ public class StrategyServiceImpl implements IStrategyService {
         Strategy strategy = strategyMapper.selectById(id);
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
+        }
+        if (autoTrade == 1 && StrategyType.isTarget(strategy.getStrategyType())) {
+            validateTargetStrategy(strategy);
         }
         strategy.setAutoTrade(autoTrade);
         strategyMapper.updateById(strategy);
@@ -477,6 +537,12 @@ public class StrategyServiceImpl implements IStrategyService {
 
         int updated = 0;
         for (Strategy strategy : running) {
+            if (StrategyType.isTarget(strategy.getStrategyType())) {
+                // TARGET 策略不使用出场指标
+                log.info("[AddDivergence] 策略 '{}' (id={}) 是 TARGET 策略，跳过",
+                        strategy.getName(), strategy.getId());
+                continue;
+            }
             // 解析现有出场指标配置
             List<StrategyIndicatorConfig> exitConfigs = strategy.getExitIndicatorConfigs() != null
                     ? new ArrayList<>(JSON.parseArray(strategy.getExitIndicatorConfigs(), StrategyIndicatorConfig.class))
@@ -611,6 +677,103 @@ public class StrategyServiceImpl implements IStrategyService {
         vo.setExitIndicatorConfigs(
                 JSON.parseArray(strategy.getExitIndicatorConfigs(), StrategyIndicatorConfig.class));
         vo.setMaxHoldingBars(strategy.getMaxHoldingBars());
+        // 历史数据没有 strategy_type，按 SIGNAL 返回
+        vo.setStrategyType(StrategyType.normalize(strategy.getStrategyType()));
         return vo;
+    }
+
+    // ─── TARGET（4h 通道档位）策略校验 ───────────────────────────────
+
+    /**
+     * TARGET 策略的参数校验，创建、修改、启用、开启自动交易时都会调用：
+     * 周期 H4、模拟盘、AUTO、PERCENT、合约账户、杠杆 &ge; 1、0 &lt; position_ratio &le; 1、止损 0～50；
+     * 止盈、分阶段止盈、ATR/EMA/SuperTrend/峰值回撤止损、最大持仓根数、出场指标、止损后暂停必须为空或关闭。
+     */
+    private void validateTargetStrategy(Strategy s) {
+        if (s.getInterval() != KLineInterval.H4) {
+            throw targetParam("TARGET 策略的 K 线周期必须是 H4");
+        }
+        if (s.getExecutionMode() != ExecutionMode.PAPER) {
+            throw targetParam("TARGET 策略只支持模拟盘（PAPER），不支持实盘（LIVE）");
+        }
+        if (s.getTradeMode() != TradeMode.AUTO) {
+            throw targetParam("TARGET 策略的交易模式必须是 AUTO");
+        }
+        if (s.getPositionSizing() != PositionSizing.PERCENT) {
+            throw targetParam("TARGET 策略的仓位计算模式必须是 PERCENT");
+        }
+        if (s.getAccountId() == null) {
+            throw targetParam("TARGET 策略必须关联合约账户");
+        }
+        IExchangeAccountService accountService = accountServiceProvider == null
+                ? null : accountServiceProvider.getIfAvailable();
+        MarketType accountMarketType = null;
+        if (accountService != null) {
+            try {
+                ExchangeAccountVO account = accountService.getById(s.getAccountId());
+                accountMarketType = account == null ? null : account.getMarketType();
+            } catch (BizException e) {
+                throw targetParam("TARGET 策略关联的账户不存在或无权使用: " + e.getMessage());
+            }
+        }
+        if (accountService == null) {
+            throw targetParam("交易服务不可用，无法确认 TARGET 策略关联的是合约账户");
+        }
+        if (accountMarketType == null || !accountMarketType.isFutures()) {
+            throw targetParam("TARGET 策略必须关联合约账户（USDM / COINM）");
+        }
+        if (s.getLeverage() == null || s.getLeverage() < 1) {
+            throw targetParam("TARGET 策略的杠杆必须大于等于 1");
+        }
+        BigDecimal ratio = s.getPositionRatio();
+        if (ratio == null || ratio.signum() <= 0 || ratio.compareTo(BigDecimal.ONE) > 0) {
+            throw targetParam("TARGET 策略的仓位比例必须在 (0, 1] 之间");
+        }
+        BigDecimal stop = s.getStopLossPct();
+        if (stop != null && (stop.signum() < 0 || stop.compareTo(new BigDecimal("50")) > 0)) {
+            throw targetParam("TARGET 策略的止损比例必须在 0～50 之间（0 或不填表示关闭）");
+        }
+        requireOff("止盈", s.getTakeProfitPct());
+        requireOff("分阶段止盈", s.getTakeProfitPct1(), s.getTakeProfitSize1(), s.getTakeProfitPct2(),
+                s.getTakeProfitSize2(), s.getTakeProfitPct3(), s.getTakeProfitSize3());
+        if (s.getMoveStopToBreakevenAfterStage() != null && s.getMoveStopToBreakevenAfterStage() > 0) {
+            throw targetParam("TARGET 策略不能配置分阶段止盈的保本上移");
+        }
+        requireOff("ATR 止损", s.getAtrStopMultiplier());
+        requireOff("ATR 止盈", s.getAtrTakeProfitMultiplier());
+        requireOff("移动 ATR 止损", s.getInitialStopMultiplier(), s.getBreakevenActivationMultiplier(),
+                s.getTrailingActivationMultiplier(), s.getTrailingDistanceMultiplier());
+        requireOff("峰值回撤止损", s.getTrailingDropPct());
+        requireOff("SuperTrend 止损", s.getSuperTrendSlOffsetPct());
+        requireOff("EMA_TRAIL 止损", s.getEmaTrailBufferPct());
+        if ((s.getEmaTrailPeriod() != null && s.getEmaTrailPeriod() > 0)
+                || (s.getEmaTrailLookback() != null && s.getEmaTrailLookback() > 0)
+                || (s.getEmaTrailingEnabled() != null && s.getEmaTrailingEnabled() != 0)) {
+            throw targetParam("TARGET 策略不能启用 EMA_TRAIL 动态止损");
+        }
+        if (s.getMaxHoldingBars() != null && s.getMaxHoldingBars() > 0) {
+            throw targetParam("TARGET 策略不能配置最大持仓 K 线根数");
+        }
+        String exitConfigs = s.getExitIndicatorConfigs();
+        if (exitConfigs != null && !exitConfigs.isBlank() && !"[]".equals(exitConfigs.trim())) {
+            throw targetParam("TARGET 策略不能配置出场指标");
+        }
+        requireOff("NEUTRAL 反向占比平仓", s.getExitOnOppositeVoteRatio());
+        if (s.getPauseOnStopLoss() != null && s.getPauseOnStopLoss() != 0) {
+            throw targetParam("TARGET 策略不能开启止损后暂停");
+        }
+    }
+
+    /** 数值型开关必须为空或 0 */
+    private static void requireOff(String name, BigDecimal... values) {
+        for (BigDecimal value : values) {
+            if (value != null && value.signum() != 0) {
+                throw targetParam("TARGET 策略不能配置" + name + "，请留空或填 0");
+            }
+        }
+    }
+
+    private static BizException targetParam(String message) {
+        return new BizException(GlobalError.PARAM_ERROR.getCode(), message);
     }
 }

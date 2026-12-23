@@ -1,3 +1,8 @@
+plugins {
+    // 内存表测试替身（InMemoryDb）通过 test fixtures 提供给 strategy-service 的回放测试使用
+    id 'java-test-fixtures'
+}
+
 description = 'order-service - 交易服务'
 
 dependencies {
@@ -28,4 +33,6 @@ dependencies {
 
     // 测试
     testImplementation libs.spring.boot.starter.test
+    testFixturesImplementation libs.spring.boot.starter
+    testFixturesImplementation libs.mybatis.plus.boot.starter
 }

@@ -5,9 +5,11 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.vertex.model.dto.strategy.StrategyIndicatorConfig;
 import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.Strategy;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.service.quote.source.QuoteDataSource;
 import com.vertex.service.strategy.mapper.StrategyMapper;
 import com.vertex.service.strategy.service.StrategyDataWarmupService;
+import com.vertex.service.strategy.target.TargetStrategyProcessor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -34,6 +36,8 @@ public class StrategyStartupRecovery {
     private final StrategyMapper strategyMapper;
     private final List<QuoteDataSource> dataSources;
     private final StrategyDataWarmupService dataWarmupService;
+    /** TARGET 策略启动后补跑一次错过的 4h K 线 */
+    private final TargetStrategyProcessor targetStrategyProcessor;
 
     @EventListener(ApplicationReadyEvent.class)
     public void recoverSubscriptions() {
@@ -88,6 +92,13 @@ public class StrategyStartupRecovery {
                     totalBackfilled);
         } else {
             log.info("[StartupRecovery] Data warmup completed, all strategies have sufficient data.");
+        }
+
+        // 4. TARGET 策略：订阅和数据预热都已就绪，补跑停机期间错过的 4h K 线
+        try {
+            targetStrategyProcessor.processAllEnabled();
+        } catch (Exception e) {
+            log.error("[StartupRecovery] TARGET catch-up failed, the minute task will retry: {}", e.getMessage(), e);
         }
 
         log.info("[StartupRecovery] Full recovery completed.");
@@ -152,6 +163,10 @@ public class StrategyStartupRecovery {
     private Set<KLineInterval> collectAllIntervals(Strategy strategy) {
         Set<KLineInterval> intervals = new HashSet<>();
         intervals.add(strategy.getInterval());
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            // TARGET 策略只用主周期 4h，没有指标周期
+            return intervals;
+        }
         List<StrategyIndicatorConfig> configs = JSON.parseArray(
                 strategy.getIndicatorConfigs(), StrategyIndicatorConfig.class);
         if (configs != null) {

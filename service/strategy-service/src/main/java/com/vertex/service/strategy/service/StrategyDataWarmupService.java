@@ -5,12 +5,14 @@ import com.vertex.model.dto.strategy.StrategyIndicatorConfig;
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.Strategy;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.service.quote.service.QuoteBackfillService;
 import com.vertex.service.quote.source.rest.KLineRestClient;
 import com.vertex.service.quote.store.KLineStore;
 import com.vertex.service.strategy.config.StrategyProperties;
 import com.vertex.service.strategy.indicator.IndicatorRegistry;
 import com.vertex.service.strategy.indicator.TechnicalIndicator;
+import com.vertex.service.strategy.target.ChannelTargetCalculator;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -45,6 +47,9 @@ public class StrategyDataWarmupService {
      * @return 补全的 K 线数量，0 表示数据已充足无需补全
      */
     public int warmup(Strategy strategy) {
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            return warmupTarget(strategy);
+        }
         List<StrategyIndicatorConfig> configs = JSON.parseArray(
                 strategy.getIndicatorConfigs(), StrategyIndicatorConfig.class);
         if (configs == null || configs.isEmpty()) {
@@ -74,6 +79,31 @@ public class StrategyDataWarmupService {
             totalBackfilled += warmupInterval(strategy, entry.getKey(), entry.getValue());
         }
         return totalBackfilled;
+    }
+
+    /**
+     * TARGET（4h 通道档位）策略的预热：固定需要 4h K 线、至少 {@link ChannelTargetCalculator#WINDOW_SIZE} 根，
+     * 不受 maxKlineHistory（500）限制。
+     */
+    private int warmupTarget(Strategy strategy) {
+        int required = ChannelTargetCalculator.WINDOW_SIZE;
+        List<KLine> existingData = klineStore.query(
+                strategy.getExchange(), strategy.getSymbol(), KLineInterval.H4, null, null, required, false);
+        int existingCount = existingData == null ? 0 : existingData.size();
+        if (existingCount >= required) {
+            long minOpen = existingData.stream().mapToLong(KLine::getOpenTime).min().orElse(0L);
+            long maxOpen = existingData.stream().mapToLong(KLine::getOpenTime).max().orElse(0L);
+            int filled = minOpen < maxOpen
+                    ? quoteBackfillService.fillGapsInRange(
+                            strategy.getExchange(), strategy.getSymbol(), KLineInterval.H4, minOpen, maxOpen)
+                    : 0;
+            log.info("[DataWarmup] TARGET strategy '{}' H4 data sufficient: {} K-lines available, filled {} gap bars.",
+                    strategy.getName(), existingCount, filled);
+            return filled;
+        }
+        log.info("[DataWarmup] TARGET strategy '{}' H4 data insufficient: {}/{}, starting backfill...",
+                strategy.getName(), existingCount, required);
+        return backfillViaRest(strategy, KLineInterval.H4, required);
     }
 
     /**

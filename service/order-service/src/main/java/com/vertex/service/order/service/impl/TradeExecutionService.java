@@ -2,6 +2,7 @@ package com.vertex.service.order.service.impl;
 
 import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
+import com.vertex.api.trading.TargetBarLevel;
 import com.vertex.api.usersetting.IUserSettingService;
 import com.vertex.common.core.GlobalError;
 import com.vertex.common.core.exception.BizException;
@@ -10,6 +11,7 @@ import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.Signal;
 import com.vertex.model.entity.strategy.SignalType;
 import com.vertex.model.entity.strategy.Strategy;
+import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.*;
 import com.vertex.service.order.client.BinanceFuturesClient;
 import com.vertex.service.order.client.BinanceTradeClient;
@@ -69,6 +71,12 @@ public class TradeExecutionService {
     /** 用户个人设置（最大使用资金截断），可选注入；user-service 未运行时降级为不限制 */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private IUserSettingService userSettingService;
+    /**
+     * TARGET（4h 通道档位）策略的模拟盘调仓服务。用可选字段注入而不是构造参数，
+     * 是为了保持本类的构造方法不变。
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private TargetPositionService targetPositionService;
 
     /**
      * 合约账户参数缓存：key = accountId_symbol_marketType，避免重复调用 Binance 设置杠杆/保证金模式。
@@ -104,10 +112,46 @@ public class TradeExecutionService {
         return strategyLocks.computeIfAbsent(strategyId, id -> new ReentrantLock(true));
     }
 
+    /** 按持仓 ID 取平仓锁。止损、止盈、人工平仓和 TARGET 调仓共用同一把锁。 */
+    ReentrantLock positionCloseLock(Long positionId) {
+        return positionCloseLocks.computeIfAbsent(positionId, id -> new ReentrantLock(true));
+    }
+
+    // ─── TARGET（4h 通道档位）调仓入口 ─────────────────────────────
+
+    /**
+     * TARGET 策略调仓：在每策略锁内把未处理的 4h K 线及档数交给 {@link TargetPositionService}。
+     * 由 {@link com.vertex.service.order.service.TradeExecutionListenerImpl#onTargetLevels} 调用，
+     * 同一策略的调仓与信号下单共用 {@code strategyLocks}，串行执行。
+     */
+    public void executeTargetLevels(Strategy strategy, List<TargetBarLevel> levels) {
+        if (strategy == null || strategy.getId() == null || levels == null || levels.isEmpty()) {
+            return;
+        }
+        if (targetPositionService == null) {
+            log.error("[Target] 策略 [{}] 的调仓服务未装配，无法调仓", strategy.getName());
+            return;
+        }
+        ReentrantLock lock = getLockForStrategy(strategy.getId());
+        lock.lock();
+        try {
+            targetPositionService.process(strategy, levels, this::positionCloseLock);
+        } catch (Exception e) {
+            log.error("[Target] 策略 [{}] 调仓异常，稍后重试", strategy.getName(), e);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     // ─── 信号执行入口 ─────────────────────────────────────────
 
     public void executeSignal(Strategy strategy, Signal signal) {
         if (signal.getSignalType() == SignalType.NEUTRAL) {
+            return;
+        }
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            // TARGET 策略只按 4h 档数调仓（executeTargetLevels），不按信号下单
+            log.warn("[Target] 策略 [{}] 是 TARGET 策略，忽略信号 {}", strategy.getName(), signal.getSignalType());
             return;
         }
         ReentrantLock lock = getLockForStrategy(strategy.getId());
@@ -330,6 +374,15 @@ public class TradeExecutionService {
             log.info("[Close] Position {} is no longer OPEN, skipping duplicate close", position.getId());
             return;
         }
+        // TARGET 策略的持仓可能刚被 4h 档位调仓改变，而调用方（止损线程、人工平仓）拿到的可能是调仓前读到的对象。
+        // 持仓锁内按数据库的最新数据平仓，避免用旧的数量、均价、已实现盈亏覆盖数据库。
+        // SIGNAL 策略和没有关联策略的持仓不做这一步，行为不变。
+        if (position.getStrategyId() != null) {
+            Strategy owner = strategyRefMapper.selectById(position.getStrategyId());
+            if (owner != null && StrategyType.isTarget(owner.getStrategyType())) {
+                refreshTargetPositionInLock(position);
+            }
+        }
         MarketType marketType = position.getMarketType();
         boolean isFutures = marketType != null && marketType.isFutures();
 
@@ -387,6 +440,34 @@ public class TradeExecutionService {
                 closeQty, order.isReduceOnly());
 
         doExecute(order, null);
+    }
+
+    /**
+     * TARGET 持仓：在持仓锁内把数据库里的最新数据同步到传入的对象，再用它走原来的平仓流程
+     * （{@link PositionManagementService#closePosition} 的 CAS 不变）。
+     * 先同步再平仓，平仓后调用方手里的对象就是最新状态：后面的止损暂停判断会读取它的已实现盈亏。
+     */
+    private void refreshTargetPositionInLock(Position position) {
+        Position latest = positionManagementService.getById(position.getId());
+        if (latest == null || latest.getStatus() != PositionStatus.OPEN) {
+            return;
+        }
+        position.setQuantity(latest.getQuantity());
+        position.setEntryPrice(latest.getEntryPrice());
+        position.setRealizedPnl(latest.getRealizedPnl());
+        position.setCurrentPrice(latest.getCurrentPrice());
+        position.setUnrealizedPnl(latest.getUnrealizedPnl());
+        position.setStopLoss(latest.getStopLoss());
+        position.setStopLossStage(latest.getStopLossStage());
+        position.setSuperTrendStopLoss(latest.getSuperTrendStopLoss());
+        position.setTakeProfit(latest.getTakeProfit());
+        position.setTakeProfitStage(latest.getTakeProfitStage());
+        position.setInitialQuantity(latest.getInitialQuantity());
+        position.setHighestPrice(latest.getHighestPrice());
+        position.setLowestPrice(latest.getLowestPrice());
+        position.setOpenBarCount(latest.getOpenBarCount());
+        log.info("[Close] TARGET position {} refreshed in lock before closing: quantity={} entryPrice={} realizedPnl={}",
+                position.getId(), position.getQuantity(), position.getEntryPrice(), position.getRealizedPnl());
     }
 
     /**
@@ -1940,6 +2021,8 @@ public class TradeExecutionService {
         try {
             Strategy strategy = strategyRefMapper.selectById(strategyId);
             if (strategy == null || strategy.getInterval() == null) return;
+            // TARGET 策略不写短冷静期
+            if (StrategyType.isTarget(strategy.getStrategyType())) return;
             long intervalMs = strategy.getInterval().getMillis();
             if (intervalMs <= 0) return;
 
@@ -2015,6 +2098,8 @@ public class TradeExecutionService {
             if (strategy == null
                     || strategy.getPauseOnStopLoss() == null
                     || strategy.getPauseOnStopLoss() != 1) return;
+            // TARGET 策略不写 24 小时止损暂停
+            if (StrategyType.isTarget(strategy.getStrategyType())) return;
 
             // 已处于有效暂停期内则跳过（不重复写库）
             if (strategy.getTradingPausedUntil() != null
