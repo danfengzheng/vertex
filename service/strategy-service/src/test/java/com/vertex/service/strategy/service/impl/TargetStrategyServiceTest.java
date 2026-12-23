@@ -203,6 +203,47 @@ class TargetStrategyServiceTest {
     }
 
     @Test
+    void targetCreateNormalizesEmaTrailingEnabledNullToZero() {
+        // 数据库 ema_trailing_enabled 默认值是 1；若不归一，MyBatis-Plus 跳过 null 会写成 1，启用时校验失败
+        StrategyCreateDTO dto = targetDto();
+        dto.setEmaTrailingEnabled(null);
+        service.create(dto);
+
+        Strategy strategy = created();
+        assertEquals(StrategyType.TARGET, strategy.getStrategyType());
+        assertEquals(0, strategy.getEmaTrailingEnabled(), "新建 TARGET 的 emaTrailingEnabled 为 null 时应归一为 0");
+
+        // 模拟写入后重新读出的策略（数据库默认值不会干扰，因为已写 0），随后“启用”必须成功
+        when(strategyMapper.selectById(7L)).thenReturn(strategy);
+        assertDoesNotThrow(() -> service.enable(7L));
+        assertEquals(1, strategy.getEnabled());
+    }
+
+    @Test
+    void targetUpdateNormalizesEmaTrailingEnabledNullToZero() {
+        Strategy target = stored(StrategyType.TARGET);
+        target.setEmaTrailingEnabled(null);
+        when(strategyMapper.selectById(7L)).thenReturn(target);
+
+        StrategyUpdateDTO dto = new StrategyUpdateDTO();
+        dto.setId(7L);
+        dto.setEmaTrailingEnabled(null);
+        service.update(dto);
+
+        ArgumentCaptor<Strategy> captor = ArgumentCaptor.forClass(Strategy.class);
+        verify(strategyMapper).updateById(captor.capture());
+        assertEquals(0, captor.getValue().getEmaTrailingEnabled(), "修改 TARGET 的 emaTrailingEnabled 为 null 时应归一为 0");
+    }
+
+    @Test
+    void targetWithEmaTrailingEnabledOneIsStillRejected() {
+        StrategyCreateDTO dto = targetDto();
+        dto.setEmaTrailingEnabled(1);
+        assertThrows(BizException.class, () -> service.create(dto));
+        verify(strategyMapper, never()).insert(any(Strategy.class));
+    }
+
+    @Test
     void signalStrategyStillRequiresIndicatorsAndDefaultsToSignal() {
         StrategyCreateDTO empty = signalDto();
         empty.setIndicatorConfigs(List.of());

@@ -1,4 +1,4 @@
-import { useState, useEffect, type ReactNode } from 'react';
+import { useState, useEffect, useRef, type ReactNode } from 'react';
 import {
   Table, Button, Space, message, Tag, Modal, Form, Select, Input, Switch,
   InputNumber, Card, Popconfirm, Divider, Tooltip, AutoComplete,
@@ -19,11 +19,14 @@ import {
   StrategyCreateDTO,
   IndicatorType,
   INDICATOR_TYPE_LABELS,
+  StrategyType,
 } from '../../api/strategy';
 import { KLINE_INTERVAL_LABELS, KLineInterval } from '../../api/quote';
 import { exchangeAccountApi, ExchangeAccountVO, MarketType } from '../../api/trading';
 import { symbolApi, ExchangeSymbolVO } from '../../api/symbol';
 import { BacktestPanel } from './BacktestPanel';
+import { TargetDetailModal } from './TargetDetailModal';
+import { TargetBacktestPanel } from './TargetBacktestPanel';
 
 const INTERVAL_OPTIONS = Object.entries(KLINE_INTERVAL_LABELS).map(([value, label]) => ({
   value,
@@ -504,8 +507,12 @@ export const StrategyConfig = () => {
   const [modalVisible, setModalVisible] = useState(false);
   const [modalLoading, setModalLoading] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [, setEditingRecord] = useState<StrategyVO | null>(null);
+  const [editingRecord, setEditingRecord] = useState<StrategyVO | null>(null);
   const [form] = Form.useForm();
+  // 表单当前选择的策略类型（SIGNAL=指标信号，TARGET=4h 趋势分档）
+  const [formStrategyType, setFormStrategyType] = useState<StrategyType>('SIGNAL');
+  // 切换到 TARGET 前暂存与 SIGNAL 共用的字段，切回 SIGNAL 时恢复，避免来回切换丢失输入
+  const signalOverlapBackup = useRef<Record<string, unknown> | null>(null);
 
   // 指标配置联动
   const [indicatorTypes, setIndicatorTypes] = useState<(IndicatorType | undefined)[]>([]);
@@ -523,6 +530,14 @@ export const StrategyConfig = () => {
   // 回测
   const [backtestVisible, setBacktestVisible] = useState(false);
   const [backtestStrategy, setBacktestStrategy] = useState<StrategyVO | null>(null);
+  // 4h 趋势分档策略：档位详情弹窗、分档回测面板
+  const [detailVisible, setDetailVisible] = useState(false);
+  const [detailStrategy, setDetailStrategy] = useState<StrategyVO | null>(null);
+  const [targetBacktestVisible, setTargetBacktestVisible] = useState(false);
+  const [targetBacktestStrategy, setTargetBacktestStrategy] = useState<StrategyVO | null>(null);
+
+  // 只列合约账户（TARGET 策略只能关联合约账户）
+  const futuresAccounts = accounts.filter((a) => a.marketType !== 'SPOT');
 
   // 币对下拉
   const [symbolOptions, setSymbolOptions] = useState<{ label: string; value: string }[]>([]);
@@ -589,8 +604,13 @@ export const StrategyConfig = () => {
   const handleCreate = () => {
     setEditingId(null);
     setEditingRecord(null);
+    signalOverlapBackup.current = null;
+    setFormStrategyType('SIGNAL');
     form.resetFields();
-    form.setFieldsValue({ indicatorConfigs: [{}], exitIndicatorConfigs: [], autoTrade: 0, positionSizing: 'FIXED' });
+    form.setFieldsValue({
+      strategyType: 'SIGNAL',
+      indicatorConfigs: [{}], exitIndicatorConfigs: [], autoTrade: 0, positionSizing: 'FIXED',
+    });
     setIndicatorTypes([undefined]);
     setHardFilters([false]);
     setExitIndicatorTypes([]);
@@ -605,11 +625,16 @@ export const StrategyConfig = () => {
   const handleEdit = (record: StrategyVO) => {
     setEditingId(record.id);
     setEditingRecord(record);
+    signalOverlapBackup.current = null;
+    // 后端没返回 strategyType（历史数据）时按 SIGNAL
+    const recordType: StrategyType = record.strategyType === 'TARGET' ? 'TARGET' : 'SIGNAL';
+    setFormStrategyType(recordType);
     // 预加载该策略对应交易所的币对选项
     fetchSymbolsByExchange(record.exchange);
     // 先更新所有 UI 状态，让条件渲染（filterConditions Form.List）在正确的 hardFilters 下挂载
-    setIndicatorTypes(record.indicatorConfigs.map((c) => c.indicatorType));
-    setHardFilters(record.indicatorConfigs.map((c) => !!c.hardFilter));
+    const entryConfigs = record.indicatorConfigs ?? [];
+    setIndicatorTypes(entryConfigs.map((c) => c.indicatorType));
+    setHardFilters(entryConfigs.map((c) => !!c.hardFilter));
     const exitConfigs = record.exitIndicatorConfigs ?? [];
     setExitIndicatorTypes(exitConfigs.map((c) => c.indicatorType));
     setExitHardFilters(exitConfigs.map((c) => !!c.hardFilter));
@@ -632,6 +657,7 @@ export const StrategyConfig = () => {
       form.setFieldsValue({
         name: record.name,
         description: record.description,
+        strategyType: recordType,
         exchange: record.exchange,
         symbol: record.symbol,
         interval: record.interval,
@@ -693,6 +719,103 @@ export const StrategyConfig = () => {
     }, 0);
   };
 
+  /**
+   * 切换策略类型：
+   * - 切到 4h 趋势分档：填入默认值（仓位 0.26、杠杆 2、手续费 0.0005、止损 8、初始资金 10000），
+   *   账户只保留合约账户；隐藏的 SIGNAL 字段不会被带入 TARGET 提交（提交时显式构造）。
+   * - 切回指标信号：恢复切换前暂存的共用字段。
+   */
+  const handleStrategyTypeChange = (type: StrategyType) => {
+    setFormStrategyType(type);
+    if (type === 'TARGET') {
+      signalOverlapBackup.current = {
+        positionRatio: form.getFieldValue('positionRatio'),
+        leverage: form.getFieldValue('leverage'),
+        marginType: form.getFieldValue('marginType'),
+        feeRate: form.getFieldValue('feeRate'),
+        stopLossPct: form.getFieldValue('stopLossPct'),
+        initialCapital: form.getFieldValue('initialCapital'),
+        accountId: form.getFieldValue('accountId'),
+      };
+      const currentAccountId = form.getFieldValue('accountId');
+      const currentIsFutures = !!accounts.find(
+        (a) => a.id === currentAccountId && a.marketType !== 'SPOT',
+      );
+      form.setFieldsValue({
+        positionRatio: 0.26,
+        leverage: 2,
+        marginType: 'ISOLATED',
+        feeRate: 0.0005,
+        stopLossPct: 8,
+        initialCapital: 10000,
+        accountId: currentIsFutures ? currentAccountId : undefined,
+      });
+    } else if (signalOverlapBackup.current) {
+      form.setFieldsValue(signalOverlapBackup.current);
+      signalOverlapBackup.current = null;
+    }
+  };
+
+  /** 构造 TARGET 提交内容：固定字段写死，所有隐藏/不允许的字段显式 null/0，绝不带出旧值 */
+  const buildTargetPayload = (values: Record<string, unknown>, id: string | null) => {
+    const stopLossPct = values.stopLossPct === undefined || values.stopLossPct === null || values.stopLossPct === ''
+      ? null
+      : values.stopLossPct;
+    const payload: Record<string, unknown> = {
+      strategyType: 'TARGET',
+      name: values.name,
+      description: values.description,
+      exchange: values.exchange,
+      symbol: values.symbol,
+      // 固定：周期 4h、模拟盘、自动执行、按资金比例、无指标、无出场指标
+      interval: 'H4',
+      executionMode: 'PAPER',
+      tradeMode: 'AUTO',
+      positionSizing: 'PERCENT',
+      indicatorConfigs: [],
+      exitIndicatorConfigs: [],
+      accountId: values.accountId,
+      initialCapital: values.initialCapital,
+      positionRatio: values.positionRatio,
+      leverage: values.leverage,
+      marginType: values.marginType,
+      feeRate: values.feeRate,
+      // 止损百分比（8 = 8%，0 或空为关闭）
+      stopLossPct,
+      autoTrade: values.autoTrade ?? 0,
+      // 以下字段 TARGET 不允许配置，显式清空（防止编辑时带入旧值或切换类型时残留）
+      minSignalStrength: null,
+      tradeQuantity: null,
+      takeProfitPct: null,
+      takeProfitPct1: null,
+      takeProfitSize1: null,
+      takeProfitPct2: null,
+      takeProfitSize2: null,
+      takeProfitPct3: null,
+      takeProfitSize3: null,
+      moveStopToBreakevenAfterStage: 0,
+      atrStopMultiplier: null,
+      atrTakeProfitMultiplier: null,
+      initialStopMultiplier: null,
+      breakevenActivationMultiplier: null,
+      trailingActivationMultiplier: null,
+      trailingDistanceMultiplier: null,
+      atrInterval: null,
+      trailingDropPct: null,
+      superTrendSlOffsetPct: null,
+      exitOnOppositeVoteRatio: null,
+      pauseOnStopLoss: false,
+      maxHoldingBars: null,
+      emaTrailPeriod: null,
+      emaTrailLookback: null,
+      emaTrailBufferPct: null,
+      // 0 = 不启用 EMA 移动止损（数据库该列默认值是 1，必须显式传 0，否则新建后无法启用）
+      emaTrailingEnabled: 0,
+    };
+    if (id) payload.id = id;
+    return payload;
+  };
+
   const handleDelete = async (id: string) => {
     try {
       await strategyApi.delete(id);
@@ -740,6 +863,25 @@ export const StrategyConfig = () => {
       const values = await form.validateFields();
       setModalLoading(true);
 
+      if (values.strategyType === 'TARGET') {
+        const payload = buildTargetPayload(values as Record<string, unknown>, editingId);
+        if (editingId) {
+          await strategyApi.update(payload as unknown as Parameters<typeof strategyApi.update>[0]);
+          message.success(t('message.strategy.updateSuccess'));
+        } else {
+          await strategyApi.create(payload as unknown as StrategyCreateDTO);
+          message.success(t('message.strategy.createSuccess'));
+        }
+        setModalVisible(false);
+        loadData();
+        return;
+      }
+
+      // ── SIGNAL 策略：与改动前完全一致 ──────────────────────────
+      // 表单新增的 strategyType 不放进 SIGNAL 的提交内容（编辑时只有从 TARGET 改回 SIGNAL 才显式发送）
+      const signalValues: Record<string, unknown> = { ...(values as Record<string, unknown>) };
+      delete signalValues.strategyType;
+      const convertingFromTarget = !!editingId && editingRecord?.strategyType === 'TARGET';
       if (editingId) {
         // 可清空的数字字段：用户清空输入后值为 undefined，JSON.stringify 会将其忽略，
         // 导致后端收不到 null 从而无法清空数据库中的旧值。
@@ -757,14 +899,15 @@ export const StrategyConfig = () => {
           'takeProfitPct3', 'takeProfitSize3',
           'moveStopToBreakevenAfterStage',
         ] as const;
-        const payload: Record<string, unknown> = { id: editingId, ...values };
+        const payload: Record<string, unknown> = { id: editingId, ...signalValues };
+        if (convertingFromTarget) payload.strategyType = 'SIGNAL';
         CLEARABLE_FIELDS.forEach((key) => {
           if (payload[key] === undefined) payload[key] = null;
         });
         await strategyApi.update(payload as unknown as Parameters<typeof strategyApi.update>[0]);
         message.success(t('message.strategy.updateSuccess'));
       } else {
-        await strategyApi.create(values as StrategyCreateDTO);
+        await strategyApi.create(signalValues as unknown as StrategyCreateDTO);
         message.success(t('message.strategy.createSuccess'));
       }
       setModalVisible(false);
@@ -801,14 +944,28 @@ export const StrategyConfig = () => {
       render: (val: KLineInterval) => KLINE_INTERVAL_LABELS[val] || val,
     },
     {
+      title: t('text.strategy.strategyType'),
+      key: 'strategyType',
+      width: 130,
+      render: (_: unknown, record: StrategyVO) => (
+        record.strategyType === 'TARGET'
+          ? <Tag color="purple">{t('text.strategy.strategyTypeTarget')}</Tag>
+          : <Tag>{t('text.strategy.strategyTypeSignal')}</Tag>
+      ),
+    },
+    {
       title: t('text.strategy.indicators'),
       key: 'indicators',
       render: (_: unknown, record: StrategyVO) => (
-        <Space>
-          {record.indicatorConfigs?.map((c, i) => (
-            <Tag key={i} color="blue">{c.indicatorType}</Tag>
-          ))}
-        </Space>
+        record.strategyType === 'TARGET' ? (
+          <Tag color="blue">{t('text.strategy.targetIndicators')}</Tag>
+        ) : (
+          <Space>
+            {record.indicatorConfigs?.map((c, i) => (
+              <Tag key={i} color="blue">{c.indicatorType}</Tag>
+            ))}
+          </Space>
+        )
       ),
     },
     {
@@ -862,7 +1019,8 @@ export const StrategyConfig = () => {
     {
       title: t('common.operation'),
       key: 'action',
-      width: 300,
+      width: 460,
+      fixed: 'right' as const,
       render: (_: unknown, record: StrategyVO) => (
         <Space>
           <Button type="link" icon={<EditOutlined />} onClick={() => handleEdit(record)}>
@@ -871,10 +1029,27 @@ export const StrategyConfig = () => {
           <Button type="link" icon={<CopyOutlined />} onClick={() => handleCopy(record)}>
             {t('common.copy')}
           </Button>
+          {record.strategyType === 'TARGET' && (
+            <Button
+              type="link"
+              onClick={() => { setDetailStrategy(record); setDetailVisible(true); }}
+            >
+              {t('text.strategy.targetAction')}
+            </Button>
+          )}
           <Button
             type="link"
             icon={<ExperimentOutlined />}
-            onClick={() => { setBacktestStrategy(record); setBacktestVisible(true); }}
+            onClick={() => {
+              if (record.strategyType === 'TARGET') {
+                // TARGET 策略走 /admin/backtest/target，不走 /admin/backtest/run
+                setTargetBacktestStrategy(record);
+                setTargetBacktestVisible(true);
+              } else {
+                setBacktestStrategy(record);
+                setBacktestVisible(true);
+              }
+            }}
           >
             {t('text.strategy.backtest')}
           </Button>
@@ -910,6 +1085,7 @@ export const StrategyConfig = () => {
         dataSource={strategies}
         loading={loading}
         rowKey="id"
+        scroll={{ x: 'max-content' }}
         pagination={{
           current: pageNum,
           pageSize,
@@ -941,6 +1117,145 @@ export const StrategyConfig = () => {
             <Input.TextArea placeholder={t('placeholder.strategy.description')} rows={2} />
           </Form.Item>
 
+          <Form.Item name="strategyType" label={t('text.strategy.strategyType')} initialValue="SIGNAL">
+            <Select
+              style={{ width: 240 }}
+              options={[
+                { value: 'SIGNAL', label: t('text.strategy.strategyTypeSignal') },
+                { value: 'TARGET', label: t('text.strategy.strategyTypeTarget') },
+              ]}
+              onChange={(val: StrategyType) => handleStrategyTypeChange(val)}
+            />
+          </Form.Item>
+
+          {formStrategyType === 'TARGET' ? (
+            <>
+              <Space style={{ width: '100%' }} size="large" wrap>
+                <Form.Item
+                  name="exchange"
+                  label={t('text.strategy.exchange')}
+                  rules={[{ required: true, message: t('placeholder.strategy.exchange') }]}
+                >
+                  <Select
+                    placeholder={t('placeholder.strategy.exchange')}
+                    style={{ width: 160 }}
+                    onChange={(val: string) => {
+                      form.setFieldValue('symbol', undefined);
+                      fetchSymbolsByExchange(val);
+                    }}
+                  >
+                    <Select.Option value="binance">Binance</Select.Option>
+                    <Select.Option value="okx">OKX</Select.Option>
+                  </Select>
+                </Form.Item>
+                <Form.Item
+                  name="symbol"
+                  label={t('text.strategy.symbol')}
+                  rules={[{ required: true, message: t('placeholder.strategy.symbol') }]}
+                >
+                  <Select
+                    showSearch
+                    placeholder={t('placeholder.strategy.symbol')}
+                    style={{ width: 160 }}
+                    loading={symbolsLoading}
+                    options={symbolOptions}
+                    filterOption={(input, option) =>
+                      ((option?.value as string) ?? '').toLowerCase().includes(input.toLowerCase())
+                    }
+                  />
+                </Form.Item>
+                <Form.Item label={t('text.strategy.interval')}>
+                  <Input value="4h" disabled style={{ width: 100 }} />
+                </Form.Item>
+                <Form.Item label={t('text.trading.executionMode')}>
+                  <Input value={t('text.strategy.paperFixed')} disabled style={{ width: 140 }} />
+                </Form.Item>
+              </Space>
+              <Space style={{ width: '100%' }} size="large" wrap>
+                <Form.Item
+                  name="accountId"
+                  label={t('text.trading.account')}
+                  rules={[{ required: true, message: t('placeholder.common.select') }]}
+                >
+                  <Select
+                    showSearch
+                    optionFilterProp="label"
+                    placeholder={t('placeholder.common.select')}
+                    style={{ width: 280 }}
+                    options={futuresAccounts.map((acc) => ({
+                      value: acc.id,
+                      label: `${acc.name} (${acc.exchange}${acc.marketType ? ` · ${acc.marketType}` : ''})`,
+                    }))}
+                    onChange={(val: string) => {
+                      const acct = accounts.find((a) => a.id === val);
+                      setSelectedAccountMarketType(acct?.marketType || null);
+                    }}
+                  />
+                </Form.Item>
+                <Form.Item
+                  name="initialCapital"
+                  label={t('text.trading.initialCapital')}
+                  rules={[{ required: true, message: t('placeholder.common.select') }]}
+                >
+                  <InputNumber min={1} step={100} style={{ width: 150 }} addonAfter="USDT" />
+                </Form.Item>
+                <Form.Item
+                  name="positionRatio"
+                  label={t('text.trading.positionRatio')}
+                  tooltip={t('text.trading.positionRatioTip')}
+                  rules={[{ required: true, message: t('placeholder.common.select') }]}
+                >
+                  <InputNumber min={0.01} max={1} step={0.01} style={{ width: 120 }} />
+                </Form.Item>
+                <Form.Item
+                  name="leverage"
+                  label={t('text.trading.leverage')}
+                  rules={[{ required: true, message: t('placeholder.common.select') }]}
+                >
+                  <InputNumber min={1} max={125} step={1} style={{ width: 120 }} addonAfter="x" />
+                </Form.Item>
+                <Form.Item
+                  name="marginType"
+                  label={t('text.trading.marginType')}
+                  rules={[{ required: true, message: t('placeholder.common.select') }]}
+                >
+                  <Select style={{ width: 120 }}>
+                    <Select.Option value="ISOLATED">{t('text.trading.isolated')}</Select.Option>
+                    <Select.Option value="CROSS">{t('text.trading.cross')}</Select.Option>
+                  </Select>
+                </Form.Item>
+              </Space>
+              <Space style={{ width: '100%' }} size="large" wrap>
+                <Form.Item
+                  name="feeRate"
+                  label={t('text.strategy.feeRate')}
+                >
+                  <InputNumber min={0} max={1} step={0.0001} style={{ width: 160 }} placeholder="0.0005" />
+                </Form.Item>
+                <Form.Item
+                  name="stopLossPct"
+                  label={t('text.strategy.stopLossPctLabel')}
+                  tooltip={t('text.strategy.stopLossPctTip')}
+                >
+                  <InputNumber min={0} max={50} step={0.5} style={{ width: 150 }} addonAfter="%" placeholder={t('text.trading.disabled')} />
+                </Form.Item>
+                <Form.Item
+                  name="autoTrade"
+                  label={t('text.trading.autoTrade')}
+                  valuePropName="checked"
+                  getValueFromEvent={(checked: boolean) => (checked ? 1 : 0)}
+                  getValueProps={(value: number) => ({ checked: value === 1 })}
+                >
+                  <Switch
+                    checkedChildren={t('common.enabled')}
+                    unCheckedChildren={t('common.disabled')}
+                    onChange={(checked) => setAutoTradeEnabled(checked)}
+                  />
+                </Form.Item>
+              </Space>
+            </>
+          ) : (
+            <>
           <Space style={{ width: '100%' }} size="large">
             <Form.Item
               name="exchange"
@@ -1836,6 +2151,8 @@ export const StrategyConfig = () => {
               </Space>
             </>
           )}
+            </>
+          )}
         </Form>
       </Modal>
 
@@ -1846,8 +2163,34 @@ export const StrategyConfig = () => {
           strategyName={backtestStrategy.name}
           defaultPositionRatio={backtestStrategy.positionRatio}
           defaultFeeRate={backtestStrategy.feeRate}
+          strategy={backtestStrategy}
+          canCombine={(() => {
+            if ((backtestStrategy.strategyType ?? 'SIGNAL') === 'TARGET') return false;
+            if (backtestStrategy.interval !== 'M5') return false;
+            if ((backtestStrategy.leverage ?? 1) <= 1) return false;
+            const acct = accounts.find((a) => a.id === backtestStrategy.accountId);
+            return !!acct && acct.marketType !== 'SPOT';
+          })()}
           visible={backtestVisible}
           onClose={() => setBacktestVisible(false)}
+        />
+      )}
+
+      {/* 4h 趋势分档策略：分档回测面板（POST /admin/backtest/target） */}
+      {targetBacktestStrategy && targetBacktestVisible && (
+        <TargetBacktestPanel
+          strategy={targetBacktestStrategy}
+          visible={targetBacktestVisible}
+          onClose={() => setTargetBacktestVisible(false)}
+        />
+      )}
+
+      {/* 4h 趋势分档策略：档位详情弹窗 */}
+      {detailStrategy && detailVisible && (
+        <TargetDetailModal
+          strategy={detailStrategy}
+          visible={detailVisible}
+          onClose={() => setDetailVisible(false)}
         />
       )}
     </div>

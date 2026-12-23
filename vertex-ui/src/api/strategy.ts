@@ -80,6 +80,9 @@ export type TradeMode = 'AUTO' | 'MANUAL';
 /** 执行模式 */
 export type ExecutionMode = 'LIVE' | 'PAPER';
 
+/** 策略类型：指标信号 / 4h 趋势分档（慢腿） */
+export type StrategyType = 'SIGNAL' | 'TARGET';
+
 /** 仓位计算模式 */
 export type PositionSizing = 'FIXED' | 'PERCENT';
 
@@ -91,6 +94,8 @@ export interface StrategyVO {
   exchange: string;
   symbol: string;
   interval: KLineInterval;
+  /** 策略类型：后端未返回（历史数据）时按 SIGNAL 处理 */
+  strategyType?: StrategyType;
   indicatorConfigs: StrategyIndicatorConfig[];
   /** 出场指标配置（与入场独立，为空时跳过指标出场） */
   exitIndicatorConfigs?: StrategyIndicatorConfig[];
@@ -203,6 +208,8 @@ export interface StrategyCreateDTO {
   exchange: string;
   symbol: string;
   interval: KLineInterval;
+  /** 策略类型，不传按 SIGNAL */
+  strategyType?: StrategyType;
   indicatorConfigs: StrategyIndicatorConfig[];
   /** 出场指标配置（可选，为空则仅使用止损止盈方式平仓） */
   exitIndicatorConfigs?: StrategyIndicatorConfig[];
@@ -266,6 +273,8 @@ export interface StrategyUpdateDTO {
   exchange?: string;
   symbol?: string;
   interval?: KLineInterval;
+  /** 策略类型 SIGNAL / TARGET，null=不修改 */
+  strategyType?: StrategyType;
   indicatorConfigs?: StrategyIndicatorConfig[];
   /** 出场指标配置（传空列表=清除出场指标配置） */
   exitIndicatorConfigs?: StrategyIndicatorConfig[];
@@ -418,6 +427,157 @@ export interface BacktestResultVO {
   aiAnalysisStatus?: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | null;
 }
 
+/** 4h 趋势分档策略的档位状态 */
+export interface TargetStateVO {
+  strategyId: string;
+  /** 是否处理过 4h K 线；false 表示尚无状态记录（尚未处理） */
+  processed: boolean;
+  /** 尚未处理时的说明 */
+  message?: string | null;
+  /** 已执行档数 0~4（尚未处理时为 null） */
+  executedLevel?: number | null;
+  /** 是否止损锁定（尚未处理时为 null） */
+  stopLocked?: boolean | null;
+  /** 已处理的最近一根 4h K 线开盘时间（毫秒） */
+  lastBarTime?: number | null;
+  createTime?: string | null;
+  updateTime?: string | null;
+}
+
+/** 4h 趋势分档策略的一条调仓记录 */
+export interface TargetRebalanceVO {
+  id: string;
+  strategyId: string;
+  /** 4h K 线开盘时间（毫秒） */
+  barTime: number;
+  reason: string;
+  fromLevel: number;
+  targetLevel: number;
+  toLevel: number;
+  /** 正数加仓、负数减仓 */
+  quantity: string | number;
+  price?: string | number | null;
+  equity?: string | number | null;
+  orderId?: string | null;
+  status: string;
+  message?: string | null;
+  createTime?: string | null;
+}
+
+/** 调仓记录分页参数 */
+export type TargetRebalanceQueryDTO = PageQuery;
+
+/** 慢腿（4h 通道档位）回测配置 */
+export interface TargetBacktestConfigDTO {
+  exchange?: string;
+  symbol: string;
+  /** 开始时间（毫秒，UTC），必须对齐 4h（页面自动对齐） */
+  startTime: number;
+  /** 结束时间（毫秒，UTC），开区间（页面自动对齐） */
+  endTime: number;
+  positionRatio: number;
+  leverage: number;
+  feeRate?: number;
+  slippageRate?: number;
+  /** 止损比例 0~0.5（0.08 = 8%）；不传或 0 关闭 */
+  stopLossRatio?: number | null;
+  initialCapital?: number;
+}
+
+/** 快慢两腿合并回测配置 */
+export interface CombinedBacktestConfigDTO {
+  strategyId: string;
+  exchange?: string;
+  symbol: string;
+  startTime: number;
+  endTime: number;
+  initialCapital?: number;
+  fastPositionRatio?: number;
+  fastFeeRate?: number;
+  fastSlippageRate?: number;
+  positionRatio: number;
+  leverage: number;
+  feeRate?: number;
+  slippageRate?: number;
+  stopLossRatio?: number | null;
+}
+
+/** 回测调仓/平仓记录 */
+export interface TargetRebalanceRecord {
+  /** 成交时间（UTC 毫秒） */
+  time: number;
+  /** INITIAL | REBALANCE | STOP_LOSS | END_OF_BACKTEST */
+  reason: string;
+  fromLevel: number;
+  toLevel: number;
+  quantity: string;
+  positionAfter: string;
+  price: string;
+  equityAfter: string;
+}
+
+/** 慢腿回测结果 */
+export interface TargetBacktestResultVO {
+  exchange: string;
+  symbol: string;
+  startTime: number;
+  endTime: number;
+  initialCapital: string;
+  finalCapital: string;
+  totalProfit: string;
+  /** 收益率 (%) */
+  returnRate: string;
+  /** 最大回撤 (%) */
+  maxDrawdown: string;
+  /** 年化收益率 (%) */
+  annualizedReturn: string;
+  rebalanceCount: number;
+  stopLossCount: number;
+  totalFee: string;
+  totalFunding: string;
+  /** FUTURES | SPOT_FALLBACK */
+  priceSource?: string | null;
+  filledBars?: number | null;
+  positionRatio?: string | null;
+  leverage?: number | null;
+  feeRate?: string | null;
+  slippageRate?: string | null;
+  stopLossRatio?: string | null;
+  rebalances: TargetRebalanceRecord[];
+  dailyEquity: EquityPoint[];
+}
+
+/** 快慢两腿合并回测结果 */
+export interface CombinedBacktestResultVO {
+  exchange: string;
+  symbol: string;
+  strategyId?: string | null;
+  strategyName?: string | null;
+  startTime: number;
+  endTime: number;
+  initialCapital: string;
+  finalCapital: string;
+  totalProfit: string;
+  returnRate: string;
+  maxDrawdown: string;
+  annualizedReturn: string;
+  totalFee: string;
+  totalFunding: string;
+  fastProfit: string;
+  fastFee: string;
+  fastFunding: string;
+  fastTradeCount: number;
+  slowProfit: string;
+  slowFee: string;
+  slowFunding: string;
+  slowRebalanceCount: number;
+  slowStopLossCount: number;
+  priceSource?: string | null;
+  filledBars?: number | null;
+  slowRebalances: TargetRebalanceRecord[];
+  dailyEquity: EquityPoint[];
+}
+
 /** 策略管理 API */
 export const strategyApi = {
   create: (data: StrategyCreateDTO): Promise<ApiResponse<string>> =>
@@ -443,6 +603,14 @@ export const strategyApi = {
 
   copy: (id: string): Promise<ApiResponse<string>> =>
     request.post(`/strategy/${id}/copy`),
+
+  /** 4h 趋势分档策略：当前档位状态（其他类型会返回明确错误） */
+  targetState: (id: string): Promise<ApiResponse<TargetStateVO>> =>
+    request.get(`/strategy/${id}/target/state`),
+
+  /** 4h 趋势分档策略：调仓记录分页（按 K 线时间倒序） */
+  targetRebalances: (id: string, params: TargetRebalanceQueryDTO): Promise<ApiResponse<PageResult<TargetRebalanceVO>>> =>
+    request.get(`/strategy/${id}/target/rebalances`, { params }),
 };
 
 /** 信号游标分页参数 */
@@ -492,6 +660,14 @@ const BACKTEST_TIMEOUT = 300_000;
 export const backtestApi = {
   run: (config: BacktestConfigDTO): Promise<ApiResponse<BacktestResultVO>> =>
     request.post('/backtest/run', config, { timeout: BACKTEST_TIMEOUT }),
+
+  /** 慢腿（4h 趋势分档）回测，超时与普通回测一致（5 分钟），容纳多年区间 */
+  target: (config: TargetBacktestConfigDTO): Promise<ApiResponse<TargetBacktestResultVO>> =>
+    request.post('/backtest/target', config, { timeout: BACKTEST_TIMEOUT }),
+
+  /** 快慢两腿合并回测，超时与普通回测一致（5 分钟），容纳多年区间 */
+  combined: (config: CombinedBacktestConfigDTO): Promise<ApiResponse<CombinedBacktestResultVO>> =>
+    request.post('/backtest/combined', config, { timeout: BACKTEST_TIMEOUT }),
 
   /** 快速回测 — 使用最近 N 天数据对策略做完整回测，参数与策略配置回测保持一致 */
   quick: (params: {

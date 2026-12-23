@@ -1,7 +1,7 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import {
   Modal, Form, DatePicker, InputNumber, Button, Table, Statistic,
-  Row, Col, Card, Tag, Spin, message, Space, Divider, Empty,
+  Row, Col, Card, Tag, Spin, message, Space, Divider,
   Checkbox, Alert, Progress, Popconfirm, Tooltip, Popover,
 } from 'antd';
 import {
@@ -13,8 +13,19 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { useTranslation } from 'react-i18next';
-import { backtestApi, BacktestResultVO, BacktestConfigDTO } from '../../api/strategy';
+import {
+  backtestApi,
+  BacktestResultVO,
+  BacktestConfigDTO,
+  StrategyVO,
+  CombinedBacktestResultVO,
+  CombinedBacktestConfigDTO,
+} from '../../api/strategy';
 import { aiApi, AiBacktestProgress } from '../../api/ai';
+import { EquityChart } from '../../components/EquityChart';
+import { alignTimeRange, stopLossPctToRatio } from './backtestAlign';
+import { CombinedBacktestResultView } from './TargetBacktestResult';
+import { formatTimestamp } from '../../utils/date';
 
 interface BacktestPanelProps {
   strategyId: string;
@@ -22,121 +33,13 @@ interface BacktestPanelProps {
   /** 策略配置的仓位比例和手续费率，作为表单默认值（后端以字符串返回） */
   defaultPositionRatio?: number | string | null;
   defaultFeeRate?: number | string | null;
+  /** 策略完整配置：合并回测需要 exchange / symbol，5 分钟合约策略才显示“叠加慢腿” */
+  strategy?: StrategyVO;
+  /** 是否允许叠加慢腿：5 分钟 + 合约 + 杠杆大于 1 的 SIGNAL 策略 */
+  canCombine?: boolean;
   visible: boolean;
   onClose: () => void;
 }
-
-/** 简易资金曲线图（纯Canvas绘制，不依赖第三方图表库） */
-const EquityChart = ({ data }: { data: { time: number; equity: number }[] }) => {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || data.length < 2) return;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = rect.height * dpr;
-    ctx.scale(dpr, dpr);
-
-    const width = rect.width;
-    const height = rect.height;
-    const padding = { top: 20, right: 20, bottom: 30, left: 60 };
-    const chartW = width - padding.left - padding.right;
-    const chartH = height - padding.top - padding.bottom;
-
-    // 清空
-    ctx.clearRect(0, 0, width, height);
-
-    const equities = data.map((d) => Number(d.equity));
-    const minE = Math.min(...equities) * 0.995;
-    const maxE = Math.max(...equities) * 1.005;
-    const rangeE = maxE - minE || 1;
-
-    // 背景网格
-    ctx.strokeStyle = '#f0f0f0';
-    ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) {
-      const y = padding.top + (chartH / 4) * i;
-      ctx.beginPath();
-      ctx.moveTo(padding.left, y);
-      ctx.lineTo(padding.left + chartW, y);
-      ctx.stroke();
-
-      // Y 轴标签
-      const val = maxE - (rangeE / 4) * i;
-      ctx.fillStyle = '#999';
-      ctx.font = '11px sans-serif';
-      ctx.textAlign = 'right';
-      ctx.fillText(val.toFixed(0), padding.left - 6, y + 4);
-    }
-
-    // 绘制曲线
-    const firstEquity = Number(data[0].equity);
-    ctx.beginPath();
-    ctx.strokeStyle = '#1890ff';
-    ctx.lineWidth = 2;
-
-    for (let i = 0; i < data.length; i++) {
-      const x = padding.left + (i / (data.length - 1)) * chartW;
-      const y = padding.top + ((maxE - equities[i]) / rangeE) * chartH;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-
-    // 填充区域
-    const lastX = padding.left + chartW;
-    const baseY = padding.top + ((maxE - firstEquity) / rangeE) * chartH;
-    ctx.lineTo(lastX, padding.top + chartH);
-    ctx.lineTo(padding.left, padding.top + chartH);
-    ctx.closePath();
-    ctx.fillStyle = 'rgba(24, 144, 255, 0.08)';
-    ctx.fill();
-
-    // X轴时间标签
-    ctx.fillStyle = '#999';
-    ctx.font = '10px sans-serif';
-    ctx.textAlign = 'center';
-    const step = Math.max(1, Math.floor(data.length / 5));
-    for (let i = 0; i < data.length; i += step) {
-      const x = padding.left + (i / (data.length - 1)) * chartW;
-      const label = dayjs(Number(data[i].time)).format('MM-DD');
-      ctx.fillText(label, x, height - 8);
-    }
-
-    // 基准线（初始资金）
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = '#faad14';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padding.left, baseY);
-    ctx.lineTo(padding.left + chartW, baseY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }, [data]);
-
-  useEffect(() => {
-    draw();
-    window.addEventListener('resize', draw);
-    return () => window.removeEventListener('resize', draw);
-  }, [draw]);
-
-  if (data.length < 2) {
-    return <Empty description="数据不足" />;
-  }
-
-  return (
-    <canvas
-      ref={canvasRef}
-      style={{ width: '100%', height: 250, display: 'block' }}
-    />
-  );
-};
 
 /**
  * 缓存命中 + AI 进度提示条。
@@ -389,16 +292,80 @@ const TradeAiPopover = ({ cacheKey, tradeIndex }: { cacheKey: string; tradeIndex
 };
 
 export const BacktestPanel = ({
-  strategyId, strategyName, defaultPositionRatio, defaultFeeRate, visible, onClose,
+  strategyId, strategyName, defaultPositionRatio, defaultFeeRate,
+  strategy, canCombine = false, visible, onClose,
 }: BacktestPanelProps) => {
   const { t } = useTranslation();
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<BacktestResultVO | null>(null);
+  // 叠加慢腿（合并回测）：不勾选时完全不改变原回测请求和结果
+  const [combineSlow, setCombineSlow] = useState(false);
+  const [combinedResult, setCombinedResult] = useState<CombinedBacktestResultVO | null>(null);
+  const [alignedRange, setAlignedRange] = useState<{ start: number; end: number } | null>(null);
+  const combineEnabled = canCombine && combineSlow;
+
+  useEffect(() => {
+    if (!visible) {
+      setCombineSlow(false);
+      setCombinedResult(null);
+      setAlignedRange(null);
+    }
+  }, [visible]);
+
+  /** 合并回测：走 /admin/backtest/combined，慢腿参数与慢腿单独回测相同，开始/结束时间自动对齐 UTC 4h */
+  const handleRunCombined = async (values: Record<string, unknown>) => {
+    const range = values.timeRange as { valueOf: () => number }[];
+    const { startTime, endTime } = alignTimeRange(range[0].valueOf(), range[1].valueOf());
+    if (endTime <= startTime) {
+      message.error(t('text.strategy.timeRangeInvalid'));
+      return;
+    }
+    setAlignedRange({ start: startTime, end: endTime });
+    setLoading(true);
+    setResult(null);
+    setCombinedResult(null);
+    try {
+      const stopLossRatio = stopLossPctToRatio(values.slowStopLossPct as number | undefined);
+      const payload: CombinedBacktestConfigDTO = {
+        strategyId,
+        exchange: strategy?.exchange,
+        symbol: strategy?.symbol ?? '',
+        startTime,
+        endTime,
+        initialCapital: values.initialCapital as number | undefined,
+        fastPositionRatio: values.positionRatio as number | undefined,
+        fastFeeRate: values.feeRate as number | undefined,
+        fastSlippageRate: values.slippageRate as number | undefined,
+        positionRatio: Number(values.slowPositionRatio),
+        leverage: Number(values.slowLeverage),
+        feeRate: Number(values.slowFeeRate),
+        slippageRate: Number(values.slowSlippageRate),
+        ...(stopLossRatio === null ? {} : { stopLossRatio }),
+      };
+      const response = await backtestApi.combined(payload);
+      if (response.code === 200 && response.data) {
+        setCombinedResult(response.data);
+        message.success(t('message.strategy.backtestSuccess'));
+      } else {
+        message.error(response.message || t('message.strategy.backtestFailed'));
+      }
+    } catch {
+      // 请求拦截器已弹出后端错误
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleRun = async () => {
     try {
       const values = await form.validateFields();
+      if (combineEnabled) {
+        await handleRunCombined(values as Record<string, unknown>);
+        return;
+      }
+      setCombinedResult(null);
+      setAlignedRange(null);
       setLoading(true);
       setResult(null);
 
@@ -615,26 +582,108 @@ export const BacktestPanel = ({
          * enableAiAnalysis 提交上去永远是 false。
          * 修法：Tooltip 移到 Checkbox 的 children 里，Form.Item 直接绑到 Checkbox。
          */}
-        <Form.Item name="enableAiAnalysis" valuePropName="checked" initialValue={false}>
-          <Checkbox>
-            <Tooltip title={t('text.strategy.enableAiAnalysisTip')}>
-              {t('text.strategy.enableAiAnalysis')}
-            </Tooltip>
-          </Checkbox>
-        </Form.Item>
-        <Form.Item name="forceRefresh" valuePropName="checked" initialValue={false}>
-          <Checkbox>
-            <Tooltip title={t('text.strategy.forceRefreshTip')}>
-              {t('text.strategy.forceRefresh')}
-            </Tooltip>
-          </Checkbox>
-        </Form.Item>
+        {!combineEnabled && (
+          <>
+            <Form.Item name="enableAiAnalysis" valuePropName="checked" initialValue={false}>
+              <Checkbox>
+                <Tooltip title={t('text.strategy.enableAiAnalysisTip')}>
+                  {t('text.strategy.enableAiAnalysis')}
+                </Tooltip>
+              </Checkbox>
+            </Form.Item>
+            <Form.Item name="forceRefresh" valuePropName="checked" initialValue={false}>
+              <Checkbox>
+                <Tooltip title={t('text.strategy.forceRefreshTip')}>
+                  {t('text.strategy.forceRefresh')}
+                </Tooltip>
+              </Checkbox>
+            </Form.Item>
+          </>
+        )}
+        {canCombine && (
+          <Form.Item name="combineSlow" valuePropName="checked" initialValue={false}>
+            <Checkbox onChange={(e) => {
+              setCombineSlow(e.target.checked);
+              if (!e.target.checked) {
+                setCombinedResult(null);
+                setAlignedRange(null);
+              }
+            }}>
+              <Tooltip title={t('text.strategy.combinedEnableTip')}>
+                {t('text.strategy.combinedEnable')}
+              </Tooltip>
+            </Checkbox>
+          </Form.Item>
+        )}
         <Form.Item>
           <Button type="primary" onClick={handleRun} loading={loading} icon={<ExperimentOutlined />}>
             {t('text.strategy.runBacktest')}
           </Button>
         </Form.Item>
+        {combineEnabled && (
+          <div style={{ flexBasis: '100%', width: '100%', marginTop: 4 }}>
+            <Divider plain style={{ margin: '4px 0 10px', fontSize: 12 }}>
+              {t('text.strategy.slowLegParams')}
+            </Divider>
+            <Space wrap size="large">
+              <Form.Item
+                name="slowPositionRatio"
+                label={t('text.strategy.positionRatio')}
+                initialValue={0.26}
+                tooltip={t('text.trading.positionRatioTip')}
+                rules={[{ required: true, message: t('placeholder.common.select') }]}
+              >
+                <InputNumber min={0.01} max={1} step={0.01} style={{ width: 100 }} />
+              </Form.Item>
+              <Form.Item
+                name="slowLeverage"
+                label={t('text.trading.leverage')}
+                initialValue={2}
+                rules={[{ required: true, message: t('placeholder.common.select') }]}
+              >
+                <InputNumber min={1} max={125} step={1} style={{ width: 100 }} addonAfter="x" />
+              </Form.Item>
+              <Form.Item
+                name="slowFeeRate"
+                label={t('text.strategy.feeRate')}
+                initialValue={0.0005}
+                rules={[{ required: true, message: t('placeholder.common.select') }]}
+              >
+                <InputNumber min={0} max={1} step={0.0001} style={{ width: 110 }} />
+              </Form.Item>
+              <Form.Item
+                name="slowSlippageRate"
+                label={t('text.strategy.slippageRate')}
+                initialValue={0.0002}
+                rules={[{ required: true, message: t('placeholder.common.select') }]}
+              >
+                <InputNumber min={0} max={1} step={0.0001} style={{ width: 110 }} />
+              </Form.Item>
+              <Form.Item
+                name="slowStopLossPct"
+                label={t('text.strategy.stopLossPctLabel')}
+                initialValue={8}
+                tooltip={t('text.strategy.stopLossPctTip')}
+              >
+                <InputNumber min={0} max={50} step={0.5} style={{ width: 120 }} addonAfter="%" placeholder={t('text.trading.disabled')} />
+              </Form.Item>
+            </Space>
+            <div style={{ color: '#999', fontSize: 12 }}>{t('text.strategy.timeAlignTip')}</div>
+          </div>
+        )}
       </Form>
+
+      {combineEnabled && alignedRange && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message={t('text.strategy.timeRangeAligned', {
+            start: formatTimestamp(alignedRange.start, 'YYYY-MM-DD HH:mm'),
+            end: formatTimestamp(alignedRange.end, 'YYYY-MM-DD HH:mm'),
+          })}
+        />
+      )}
 
       {/* 缓存命中 + AI 进度提示条 */}
       {result?.cacheKey && (
@@ -642,6 +691,9 @@ export const BacktestPanel = ({
       )}
 
       <Spin spinning={loading}>
+        {combinedResult && (
+          <CombinedBacktestResultView result={combinedResult} />
+        )}
         {result && (
           <>
             {result.priceSource === 'SPOT_FALLBACK' && (
@@ -748,7 +800,7 @@ export const BacktestPanel = ({
           </>
         )}
 
-        {!result && !loading && (
+        {!result && !combinedResult && !loading && (
           <div style={{ textAlign: 'center', padding: '60px 0', color: '#999' }}>
             <ExperimentOutlined style={{ fontSize: 48, marginBottom: 16, display: 'block' }} />
             <p>配置回测参数后点击"执行回测"开始</p>

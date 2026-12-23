@@ -128,6 +128,7 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setMoveStopToBreakevenAfterStage(dto.getMoveStopToBreakevenAfterStage());
         validateStagedTakeProfit(strategy);
         if (strategyType == StrategyType.TARGET) {
+            normalizeTargetDefaults(strategy);
             validateTargetStrategy(strategy);
         }
         strategyMapper.insert(strategy);
@@ -230,6 +231,7 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setEmaTrailingEnabled(dto.getEmaTrailingEnabled());
 
         if (newType == StrategyType.TARGET) {
+            normalizeTargetDefaults(strategy);
             // TARGET 的全部约束按修改后的配置重新校验（包括不能改成 LIVE）
             validateTargetStrategy(strategy);
         }
@@ -683,6 +685,18 @@ public class StrategyServiceImpl implements IStrategyService {
     }
 
     // ─── TARGET（4h 通道档位）策略校验 ───────────────────────────────
+
+    /**
+     * TARGET 策略入库前补齐列默认值带来的坑：
+     * stg_strategy.ema_trailing_enabled 的数据库默认值是 1，MyBatis-Plus 插入会跳过 null 字段，
+     * 于是新建的 TARGET 会被写成 1，随后“启用 / 改自动交易”时 validateTargetStrategy 读到 1 就拒绝。
+     * 这里把 null 归一为 0（0 = 不启用 EMA 移动止损，校验允许）；显式传 1 仍然会被校验拒绝。SIGNAL 不受影响。
+     */
+    private void normalizeTargetDefaults(Strategy s) {
+        if (s.getEmaTrailingEnabled() == null) {
+            s.setEmaTrailingEnabled(0);
+        }
+    }
 
     /**
      * TARGET 策略的参数校验，创建、修改、启用、开启自动交易时都会调用：
