@@ -26,13 +26,26 @@ public class FarbSignalPurgeJob {
         if (properties.getSignalTtlDays() <= 0) return;
         long cutoff = System.currentTimeMillis()
                 - TimeUnit.DAYS.toMillis(properties.getSignalTtlDays());
+        long start = System.currentTimeMillis();
         int total = 0;
-        total += signalStore.purgeExpired(FarbSignalStore.PFX_PREM,    cutoff);
-        total += signalStore.purgeExpired(FarbSignalStore.PFX_OI,      cutoff);
-        total += signalStore.purgeExpired(FarbSignalStore.PFX_LSR,     cutoff);
-        total += signalStore.purgeExpired(FarbSignalStore.PFX_TBSR,    cutoff);
-        total += signalStore.purgeExpired(FarbSignalStore.PFX_VOL,     cutoff);
+        // 五个前缀互相隔离：一个失败不影响其余
+        total += purgeOne(FarbSignalStore.PFX_PREM, cutoff);
+        total += purgeOne(FarbSignalStore.PFX_OI,   cutoff);
+        total += purgeOne(FarbSignalStore.PFX_LSR,  cutoff);
+        total += purgeOne(FarbSignalStore.PFX_TBSR, cutoff);
+        total += purgeOne(FarbSignalStore.PFX_VOL,  cutoff);
         // FUNDING 历史不清（数据量小）
-        log.info("[FarbSignalPurge] cleaned {} entries older than {}d", total, properties.getSignalTtlDays());
+        log.info("[FarbSignalPurge] cleaned {} entries older than {}d, took {}ms",
+                total, properties.getSignalTtlDays(), System.currentTimeMillis() - start);
+    }
+
+    /** 单个前缀清理，异常隔离：失败只记 ERROR，不影响其他前缀。 */
+    private int purgeOne(String prefix, long cutoff) {
+        try {
+            return signalStore.purgeExpired(prefix, cutoff);
+        } catch (Exception ex) {
+            log.error("[FarbSignalPurge] purge failed prefix={} err={}", prefix, ex.getMessage(), ex);
+            return 0;
+        }
     }
 }

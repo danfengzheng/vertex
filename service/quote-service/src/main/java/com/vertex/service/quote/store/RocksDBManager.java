@@ -235,6 +235,134 @@ public class RocksDBManager implements InitializingBean, DisposableBean {
         return null;
     }
 
+    /**
+     * 通用的流式前缀遍历能力：按 key 字典序逐个回调，不把整段数据读进内存，也不读取 value。
+     * <p>
+     * 使用 total order seek（不走 prefix bloom filter），由调用方通过 {@code key.startsWith(prefix)}
+     * 语义约束边界；迭代过程调用方可随时 {@link KeyCursor#seekTo(String) seek 前进} 或
+     * {@link KeyCursor#stop() 提前结束}。任意时刻堆内最多只保留一批待删 key（{@code batchSize} 条），
+     * 用 {@link WriteBatch} 提交。迭代结束会检查 {@code iterator.status()}，出错抛出异常。
+     * </p>
+     *
+     * @param prefix   前缀（含）
+     * @param batchSize 每批提交的删除条数
+     * @param callback  每个 key 回调一次，返回 true 表示删除该 key（不读 value）
+     * @return 实际删除条数
+     */
+    public int forEachKey(String prefix, int batchSize, KeyCallback callback) throws RocksDBException {
+        byte[] prefixBytes = prefix.getBytes(StandardCharsets.UTF_8);
+        int deleted = 0;
+        List<byte[]> pending = new ArrayList<>(batchSize);
+
+        try (ReadOptions readOptions = new ReadOptions()) {
+            readOptions.setTotalOrderSeek(true);
+
+            try (RocksIterator iterator = db.newIterator(readOptions);
+                 WriteOptions writeOptions = new WriteOptions()) {
+                iterator.seek(prefixBytes);
+
+                KeyCursor cursor = new KeyCursor();
+                while (iterator.isValid()) {
+                    byte[] keyBytes = iterator.key();
+                    if (!startsWith(keyBytes, prefixBytes)) {
+                        break;
+                    }
+
+                    String key = new String(keyBytes, StandardCharsets.UTF_8);
+                    cursor.reset(key);
+                    boolean delete = callback.delete(cursor);
+
+                    if (cursor.stopRequested) {
+                        break;
+                    }
+                    if (cursor.nextSeekKey != null) {
+                        byte[] target = cursor.nextSeekKey.getBytes(StandardCharsets.UTF_8);
+                        // 保护：seek 目标必须严格大于当前 key，否则遍历不向前、会死循环
+                        if (compareBytes(target, keyBytes) <= 0) {
+                            throw new IllegalArgumentException(
+                                    "forEachKey seek target must be strictly greater than current key: "
+                                            + "current=" + key + " target=" + cursor.nextSeekKey);
+                        }
+                        iterator.seek(target);
+                        continue;
+                    }
+                    if (delete) {
+                        pending.add(keyBytes);
+                        if (pending.size() >= batchSize) {
+                            flushDeletes(writeOptions, pending);
+                            deleted += pending.size();
+                            pending.clear();
+                        }
+                    }
+                    iterator.next();
+                }
+
+                iterator.status(); // 触发底层状态检查，出错会抛出 RocksDBException
+                if (!pending.isEmpty()) {
+                    flushDeletes(writeOptions, pending);
+                    deleted += pending.size();
+                    pending.clear();
+                }
+            }
+        }
+        return deleted;
+    }
+
+    private void flushDeletes(WriteOptions writeOptions, List<byte[]> keys) throws RocksDBException {
+        try (WriteBatch batch = new WriteBatch()) {
+            for (byte[] key : keys) {
+                batch.delete(key);
+            }
+            db.write(writeOptions, batch);
+        }
+    }
+
+    private boolean startsWith(byte[] key, byte[] prefix) {
+        if (key.length < prefix.length) {
+            return false;
+        }
+        for (int i = 0; i < prefix.length; i++) {
+            if (key[i] != prefix[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 流式遍历回调：返回 true 表示删除当前 key；可通过 cursor 前进或提前结束。 */
+    @FunctionalInterface
+    public interface KeyCallback {
+        boolean delete(KeyCursor cursor) throws RocksDBException;
+    }
+
+    /** 流式遍历游标：暴露当前 key，并提供 seek 前进 / 停止能力。 */
+    public static final class KeyCursor {
+        private String key;
+        private String nextSeekKey;
+        private boolean stopRequested;
+
+        private void reset(String key) {
+            this.key = key;
+            this.nextSeekKey = null;
+            this.stopRequested = false;
+        }
+
+        /** 当前 key（UTF-8）。 */
+        public String key() {
+            return key;
+        }
+
+        /** 前进到指定 key（含）；下次回调从该位置开始。 */
+        public void seekTo(String nextKey) {
+            this.nextSeekKey = nextKey;
+        }
+
+        /** 提前结束遍历。 */
+        public void stop() {
+            this.stopRequested = true;
+        }
+    }
+
     private int compareBytes(byte[] a, byte[] b) {
         int len = Math.min(a.length, b.length);
         for (int i = 0; i < len; i++) {

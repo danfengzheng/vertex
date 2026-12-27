@@ -75,19 +75,22 @@ public class FarbSignalStore {
     // ─── 按 symbol range scan ────────────────────────────────────────────────
 
     /**
-     * 按时间倒序拉最近 N 条。
-     * <p>使用 seekForPrev 从 upperBound 开始反向遍历。这里简化为正向拉全区间 + Collections.reverse，
-     * 因为单 symbol N 通常 ≤ 100，性能可接受。</p>
+     * 按时间倒序拉最近 N 条，返回结果按时间升序（与旧实现一致）。
+     * <p>用 {@link RocksDBManager#rangeQueryReverse(String, String, String, int) 反向查询} 只读
+     * 最近 limit 条（不再全量拉取），再反转为升序。解析失败的条目跳过，不向前补足。</p>
      */
     public <T> List<T> scanRecent(String prefix, String symbol, int limit, Class<T> clazz) {
+        if (limit <= 0) {
+            return List.of();
+        }
         String startKey = key(prefix, symbol, 0L);
         String endKey   = key(prefix, symbol, Long.MAX_VALUE);
-        List<Map.Entry<String, byte[]>> raw = rocksDB.rangeQuery(prefix + pad(symbol) + ":",
-                startKey, endKey, Integer.MAX_VALUE);
-        List<T> results = new ArrayList<>(Math.min(limit, raw.size()));
-        // 拿末尾 limit 条（rangeQuery 已按字典序 = 时间序升序）
-        int from = Math.max(0, raw.size() - limit);
-        for (int i = from; i < raw.size(); i++) {
+        // 反向查询返回「新 → 旧」最近 limit 条
+        List<Map.Entry<String, byte[]>> raw = rocksDB.rangeQueryReverse(
+                prefix + pad(symbol) + ":", startKey, endKey, limit);
+        // 反转为升序，保证与旧实现顺序一致
+        List<T> results = new ArrayList<>(raw.size());
+        for (int i = raw.size() - 1; i >= 0; i--) {
             try {
                 results.add(JSON.parseObject(raw.get(i).getValue(), clazz));
             } catch (Exception ex) {
@@ -144,29 +147,85 @@ public class FarbSignalStore {
     // ─── 清理 ────────────────────────────────────────────────────────────────
 
     /**
-     * 删除 prefix 下时间戳 < olderThan 的数据。
-     * <p>简化实现：range scan + delete。数据量大时可用 RocksDB deleteRange 优化。</p>
+     * 删除 prefix 下时间戳 &lt; olderThan 的数据。
+     * <p>
+     * 流式清理：走 {@link RocksDBManager#forEachKey} 只按 key 遍历（不读 value），任意时刻堆内
+     * 最多保留一批待删 key（每批 1000 条，用 WriteBatch 提交）。每个 key 先严格校验格式，不合法就
+     * 计数并跳过（不删除、不参与跳跃判断）；合法且未过期时直接 seek 到该 symbol 的下一个，避免扫完
+     * 未过期数据。边界不变（只删 ts &lt; olderThan、不越过 prefix），返回实际删除条数。
+     * </p>
      */
     public int purgeExpired(String prefix, long olderThanMs) {
-        // 全 symbol 范围扫描（按 prefix）
-        List<Map.Entry<String, byte[]>> raw = rocksDB.rangeQuery(prefix, null, null, Integer.MAX_VALUE);
-        int deleted = 0;
-        for (var e : raw) {
-            long ts = extractTs(e.getKey());
-            if (ts < olderThanMs) {
-                try {
-                    rocksDB.delete(e.getKey());
-                    deleted++;
-                } catch (RocksDBException ex) {
-                    log.warn("[FarbSignalStore] purge delete failed key={} err={}", e.getKey(), ex.getMessage());
+        int[] invalidCount = new int[1];
+
+        int deleted;
+        try {
+            deleted = rocksDB.forEachKey(prefix, 1000, cursor -> {
+                String key = cursor.key();
+                ParsedKey pk = parseKey(prefix, key);
+                if (pk == null) {
+                    invalidCount[0]++;
+                    return false; // 非法 key：跳过，不删除也不跳跃
                 }
-            }
+                if (pk.ts() < olderThanMs) {
+                    return true; // 过期：删除
+                }
+                // 合法且未过期：该 symbol 内后续 key 只会更新，直接跳到下一个 symbol
+                cursor.seekTo(prefix + nextSymbol(pk.symbol()));
+                return false;
+            });
+        } catch (Exception ex) {
+            log.error("[FarbSignalStore] purge failed prefix={} err={}", prefix, ex.getMessage());
+            throw new IllegalStateException("purge failed prefix=" + prefix, ex);
+        }
+
+        if (invalidCount[0] > 0) {
+            log.warn("[FarbSignalStore] purge skipped {} invalid key(s) under prefix={}",
+                    invalidCount[0], prefix);
         }
         if (deleted > 0) {
             log.info("[FarbSignalStore] purged {} entries under prefix={} olderThan={}",
                     deleted, prefix, olderThanMs);
         }
         return deleted;
+    }
+
+    /** 严格解析后的合法 key。 */
+    private record ParsedKey(String symbol, long ts) {}
+
+    /**
+     * 严格校验并解析 key：以 prefix 开头、总长度恰好 = prefix + 12(symbol) + 1(':') + 15(ts)、
+     * 分隔符为 ':'、末 15 位全是 ASCII '0'-'9'。不合法返回 null。
+     */
+    private static ParsedKey parseKey(String prefix, String key) {
+        int expected = prefix.length() + SYMBOL_PAD + 1 + TS_WIDTH;
+        if (key == null || key.length() != expected || !key.startsWith(prefix)) {
+            return null;
+        }
+        if (key.charAt(prefix.length() + SYMBOL_PAD) != ':') {
+            return null;
+        }
+        String tail = key.substring(key.length() - TS_WIDTH);
+        for (int i = 0; i < tail.length(); i++) {
+            char c = tail.charAt(i);
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        long ts;
+        try {
+            ts = Long.parseLong(tail);
+        } catch (NumberFormatException ex) {
+            return null;
+        }
+        return new ParsedKey(key.substring(prefix.length(), prefix.length() + SYMBOL_PAD), ts);
+    }
+
+    /** 12 位 symbol 的下一个字典序前缀（用于 seek 跳过整个 symbol，不漏相邻 symbol）。 */
+    private static String nextSymbol(String symbol) {
+        char[] chars = symbol.toCharArray();
+        chars[chars.length - 1] = (char) (chars[chars.length - 1] + 1);
+        return new String(chars);
     }
 
     // ─── 内部：key 编码 ──────────────────────────────────────────────────────
