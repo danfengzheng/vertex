@@ -88,6 +88,12 @@ public class Strategy extends BaseEntity {
     /** 仓位计算模式 FIXED/PERCENT */
     private PositionSizing positionSizing;
 
+    /**
+     * 资金基数 AVAILABLE / EQUITY（数据库默认 AVAILABLE）。
+     * EQUITY = 按账户总权益（marginBalance）计算仓位，仅 LIVE + PERCENT 生效；PAPER 不受影响。
+     */
+    private CapitalBase capitalBase;
+
     /** 每次交易数量（FIXED 模式） */
     private BigDecimal tradeQuantity;
 

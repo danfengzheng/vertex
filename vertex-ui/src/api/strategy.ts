@@ -114,6 +114,8 @@ export interface StrategyVO {
   accountId?: string;
   /** 仓位计算模式 */
   positionSizing?: PositionSizing;
+  /** 资金基数 AVAILABLE/EQUITY（仅 LIVE + PERCENT 生效） */
+  capitalBase?: 'AVAILABLE' | 'EQUITY';
   /** 每次交易数量（FIXED模式） */
   tradeQuantity?: number;
   /** 仓位比例 0-1（PERCENT模式） */
@@ -220,6 +222,7 @@ export interface StrategyCreateDTO {
   executionMode?: ExecutionMode;
   accountId?: string;
   positionSizing?: PositionSizing;
+  capitalBase?: 'AVAILABLE' | 'EQUITY';
   tradeQuantity?: number;
   positionRatio?: number;
   initialCapital?: number;
@@ -285,6 +288,7 @@ export interface StrategyUpdateDTO {
   executionMode?: ExecutionMode;
   accountId?: string;
   positionSizing?: PositionSizing;
+  capitalBase?: 'AVAILABLE' | 'EQUITY';
   tradeQuantity?: number;
   positionRatio?: number;
   initialCapital?: number;
@@ -440,6 +444,18 @@ export interface TargetStateVO {
   stopLocked?: boolean | null;
   /** 已处理的最近一根 4h K 线开盘时间（毫秒） */
   lastBarTime?: number | null;
+  /** 未完成调仓订单ID（实盘结果未确认） */
+  pendingOrderId?: string | null;
+  /** 未完成调仓的 4h K 线时间 */
+  pendingBarTime?: number | null;
+  pendingFromLevel?: number | null;
+  pendingRawLevel?: number | null;
+  pendingToLevel?: number | null;
+  /** 未完成调仓时的总权益 */
+  pendingEquity?: string | number | null;
+  /** 该根 K 线已被拒次数 */
+  attempts?: number | null;
+  nextRetryTime?: string | null;
   createTime?: string | null;
   updateTime?: string | null;
 }
@@ -603,6 +619,10 @@ export const strategyApi = {
 
   copy: (id: string): Promise<ApiResponse<string>> =>
     request.post(`/strategy/${id}/copy`),
+
+  /** TARGET 实盘开关状态（开关打开时 TARGET 才能选实盘） */
+  targetLiveStatus: (): Promise<ApiResponse<{ enabled: boolean }>> =>
+    request.get('/strategy/target-live-status'),
 
   /** 4h 趋势分档策略：当前档位状态（其他类型会返回明确错误） */
   targetState: (id: string): Promise<ApiResponse<TargetStateVO>> =>

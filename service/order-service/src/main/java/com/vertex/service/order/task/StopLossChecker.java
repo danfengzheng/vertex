@@ -62,7 +62,7 @@ public class StopLossChecker {
                 log.info("[SL/TP Task] Stop loss triggered: {} {} side={} currentPrice={} worstPrice={} stopLoss={}",
                         position.getExchange(), position.getSymbol(), position.getSide(),
                         currentPrice, worstPrice, position.getStopLoss());
-                close(position);
+                close(position, worstPrice);
                 triggered = true;
             }
         }
@@ -80,7 +80,7 @@ public class StopLossChecker {
                 log.info("[SL/TP Task] SuperTrend stop triggered: {} {} side={} currentPrice={} worstPrice={} superTrendStopLoss={}",
                         position.getExchange(), position.getSymbol(), position.getSide(),
                         currentPrice, worstPrice, position.getSuperTrendStopLoss());
-                close(position);
+                close(position, worstPrice);
                 triggered = true;
             }
         }
@@ -109,7 +109,7 @@ public class StopLossChecker {
                         log.info("[Peak Drop SL] LONG triggered: {} {} peak={} dropPct={}% currentPrice={}",
                                 position.getExchange(), position.getSymbol(),
                                 peak, strategy.getTrailingDropPct(), currentPrice);
-                        close(position);
+                        close(position, currentPrice);
                         triggered = true;
                     }
                 } else {
@@ -126,7 +126,7 @@ public class StopLossChecker {
                         log.info("[Peak Drop SL] SHORT triggered: {} {} trough={} dropPct={}% currentPrice={}",
                                 position.getExchange(), position.getSymbol(),
                                 trough, strategy.getTrailingDropPct(), currentPrice);
-                        close(position);
+                        close(position, currentPrice);
                         triggered = true;
                     }
                 }
@@ -150,13 +150,14 @@ public class StopLossChecker {
      * 执行止损平仓。上次尝试后持仓仍未平（失败或成交未回报）时，间隔一个轮询周期再试，
      * 避免实时检查以亚秒级频率重复下单和告警。
      */
-    private void close(Position position) {
+    private void close(Position position, BigDecimal stopTriggerPrice) {
         Long last = lastAttempt.get(position.getId());
         long minGapNanos = tradingProperties.getSlTpCheckInterval() * 1_000_000L;
         if (last != null && System.nanoTime() - last < minGapNanos) {
             log.debug("[SL] Position {} close attempted recently, waiting before retry", position.getId());
             return;
         }
+        position.setStopTriggerPrice(stopTriggerPrice);
         try {
             tradeExecutionService.executeStopLossClose(position);
             // 必须在平仓之后：executeStopLossClose 发现已有暂停期时会跳过 24h 熔断

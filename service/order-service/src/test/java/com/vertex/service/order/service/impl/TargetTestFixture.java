@@ -108,9 +108,11 @@ final class TargetTestFixture {
                 throw new IllegalStateException(e);
             }
         }
-        service = new TargetPositionService(strategies, positionManagement, transaction, notifier);
+        service = new TargetPositionService(strategies, positionManagement, transaction, null, new TradingProperties(), notifier);
+        TradeFeeService tradeFeeService = new TradeFeeService(strategies, accounts, futures);
         trades = new TradeExecutionService(orders, strategies, accounts, paper, positionManagement,
-                new TradeFeeService(strategies, accounts, futures),
+                tradeFeeService,
+                new OrderSettlementService(orders, positionManagement, tradeFeeService, strategies),
                 new FuturesCloseService(futures, positions, notifier) {
                     @Override
                     void sleep(long millis) {

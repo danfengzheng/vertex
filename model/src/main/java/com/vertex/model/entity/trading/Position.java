@@ -148,4 +148,12 @@ public class Position extends BaseEntity {
      * </p>
      */
     private BigDecimal superTrendStopLoss;
+
+    /**
+     * 止损触发价（内存态，不落库）。止损线程在加锁前判断止损时把触发价挂在这里，
+     * 供 {@code TradeExecutionService} 在锁内刷新 TARGET 持仓后重新判断「触发价是否仍碰到新止损价」。
+     * 手动平仓不设置此字段。
+     */
+    @TableField(exist = false)
+    private transient BigDecimal stopTriggerPrice;
 }

@@ -46,6 +46,8 @@ public class TargetPositionService {
     private final StrategyRefMapper strategyRefMapper;
     private final PositionManagementService positionManagementService;
     private final TargetRebalanceTransaction transaction;
+    private final LiveTargetRebalanceService liveTargetRebalanceService;
+    private final com.vertex.service.order.config.TradingProperties tradingProperties;
     private final CompositeTradeNotifier compositeTradeNotifier;
 
     /** 重复告警去重：key = strategyId:reason */
@@ -71,9 +73,13 @@ public class TargetPositionService {
         if (fresh == null || !StrategyType.isTarget(fresh.getStrategyType())) {
             return;
         }
+        if (fresh.getExecutionMode() == ExecutionMode.LIVE) {
+            processLive(strategyId, fresh, levels, positionLocks);
+            return;
+        }
         if (fresh.getExecutionMode() != ExecutionMode.PAPER) {
             alert(strategyId, "LIVE_BLOCKED", "策略 [" + fresh.getName() + "] 是 TARGET 策略，执行模式为 "
-                    + fresh.getExecutionMode() + "。TARGET 只允许模拟盘（PAPER），已拒绝调仓");
+                    + fresh.getExecutionMode() + "。TARGET 只允许模拟盘（PAPER）或实盘（LIVE），已拒绝调仓");
             return;
         }
         if (!Integer.valueOf(1).equals(fresh.getEnabled()) || !Integer.valueOf(1).equals(fresh.getAutoTrade())) {
@@ -117,6 +123,32 @@ public class TargetPositionService {
                 log.warn("[Target] 策略 [{}] 订单 {} 的成交通知发送失败: {}",
                         fresh.getName(), outcome.order().getId(), e.getMessage());
             }
+        }
+    }
+
+    /** 实盘调仓：独立检查开关（不依赖创建/启用时的校验） */
+    private void processLive(Long strategyId, Strategy fresh, List<TargetBarLevel> levels,
+                             Function<Long, ReentrantLock> positionLocks) {
+        if (!tradingProperties.isTargetLiveEnabled()) {
+            alert(strategyId, "LIVE_BLOCKED", "策略 [" + fresh.getName() + "] 是 TARGET 策略，实盘开关未打开，已拒绝调仓");
+            return;
+        }
+        if (!Integer.valueOf(1).equals(fresh.getEnabled()) || !Integer.valueOf(1).equals(fresh.getAutoTrade())) {
+            return;
+        }
+        if (fresh.getTradeMode() == TradeMode.MANUAL) {
+            alert(strategyId, "MANUAL_BLOCKED", "策略 [" + fresh.getName() + "] 是 TARGET 策略，交易模式必须为 AUTO，"
+                    + "当前为 MANUAL，已跳过调仓");
+            return;
+        }
+        // 持仓锁由实盘服务按阶段获取：加仓请求在途时不能挡住止损
+        try {
+            liveTargetRebalanceService.rebalance(fresh, levels, positionLocks);
+        } catch (TargetRetryException e) {
+            liveTargetRebalanceService.alert(fresh, "RETRY", "调仓未完成，稍后重试: " + e.getMessage());
+        } catch (Exception e) {
+            log.error("[Target] 策略 [{}] 实盘调仓失败，稍后重试", fresh.getName(), e);
+            liveTargetRebalanceService.alert(fresh, "FAILED", "实盘调仓失败，稍后重试: " + e.getMessage());
         }
     }
 

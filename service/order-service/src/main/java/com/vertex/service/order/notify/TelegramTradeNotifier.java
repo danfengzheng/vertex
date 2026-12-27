@@ -115,7 +115,9 @@ public class TelegramTradeNotifier implements TradeNotifier {
         sb.append(emoji).append(" <b>").append(title).append("</b>\n");
         sb.append("交易对: <code>").append(escapeHtml(order.getSymbol())).append("</code>\n");
         sb.append("交易所: <code>").append(escapeHtml(order.getExchange())).append("</code>\n");
-        sb.append("方向: <code>").append(order.getSide()).append("</code>\n");
+        if (order.getSide() != null) {
+            sb.append("方向: <code>").append(order.getSide()).append("</code>\n");
+        }
         if (order.getQuantity() != null) {
             sb.append("数量: <code>").append(formatQuantity(order.getQuantity())).append("</code>\n");
         }
@@ -142,6 +144,7 @@ public class TelegramTradeNotifier implements TradeNotifier {
             case "ATTEMPT_FAILED" -> "平仓失败（正在自动重试）";
             case "RECONCILED" -> "平仓已完成（对账确认）";
             case "FINAL_GIVEUP" -> "平仓最终失败 - 需人工介入";
+            case "TARGET_ALERT" -> "慢腿实盘告警";
             default -> "平仓告警";
         };
     }

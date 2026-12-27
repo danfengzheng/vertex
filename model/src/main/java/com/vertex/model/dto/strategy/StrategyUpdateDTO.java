@@ -1,6 +1,7 @@
 package com.vertex.model.dto.strategy;
 
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.strategy.CapitalBase;
 import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.MarginType;
@@ -47,6 +48,8 @@ public class StrategyUpdateDTO {
     private Long accountId;
     /** 仓位计算模式 FIXED/PERCENT */
     private PositionSizing positionSizing;
+    /** 资金基数 AVAILABLE/EQUITY（仅 LIVE + PERCENT 生效，默认 AVAILABLE） */
+    private CapitalBase capitalBase;
     private BigDecimal tradeQuantity;
     /** 仓位比例 0-1（PERCENT 模式） */
     private BigDecimal positionRatio;

@@ -33,6 +33,19 @@ dependencies {
 
     // 测试
     testImplementation libs.spring.boot.starter.test
+    testImplementation 'com.h2database:h2:2.2.224'
+    // 实盘测试底座（假币安 + 真实 Spring 事务 + H2），strategy-service 的实盘回放也用
     testFixturesImplementation libs.spring.boot.starter
+    testFixturesImplementation libs.spring.boot.starter.test
     testFixturesImplementation libs.mybatis.plus.boot.starter
+    testFixturesImplementation libs.mybatis.spring
+    testFixturesImplementation libs.okhttp
+    testFixturesImplementation libs.fastjson2
+    testFixturesImplementation 'com.h2database:h2:2.2.224'
+    testFixturesImplementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    testFixturesImplementation project(':api')
+    testFixturesImplementation project(':model')
+    testFixturesImplementation project(':common:common-core')
+    testFixturesImplementation project(':common:common-web')
+    testFixturesImplementation project(':service:quote-service')
 }

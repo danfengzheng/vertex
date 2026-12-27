@@ -58,8 +58,10 @@ class FuturesCloseSafetyTest {
         FuturesCloseService closes = new FuturesCloseService(futures, positionMapper, notifier) {
             @Override void sleep(long millis) {}
         };
+        TradeFeeService fees = new TradeFeeService(strategies, accounts, futures);
         trades = new TradeExecutionService(orderMapper, strategies, accounts, paper, pm,
-                new TradeFeeService(strategies, accounts, futures), closes, mock(BinanceTradeClient.class),
+                fees, new OrderSettlementService(orderMapper, pm, fees, strategies), closes,
+                mock(BinanceTradeClient.class),
                 futures, notifier, new TradingProperties(), mock(KLineStore.class));
 
         strategy = new Strategy();

@@ -49,6 +49,7 @@ class TradeFeeTest {
     void setUp() {
         PositionManagementService pm = new PositionManagementService(positionMapper, orderMapper, strategies);
         trades = new TradeExecutionService(orderMapper, strategies, accounts, paper, pm, fees,
+                new OrderSettlementService(orderMapper, pm, fees, strategies),
                 new FuturesCloseService(futures, positionMapper, mock(CompositeTradeNotifier.class)) {
                     @Override void sleep(long millis) {}
                 },

@@ -161,6 +161,7 @@ export const TargetDetailModal = ({ strategy, visible, onClose }: TargetDetailMo
       );
     }
     return (
+      <>
       <Row gutter={[16, 16]}>
         <Col xs={12} md={6}>
           <Card size="small">
@@ -199,6 +200,16 @@ export const TargetDetailModal = ({ strategy, visible, onClose }: TargetDetailMo
           </Card>
         </Col>
       </Row>
+      {state.pendingOrderId ? (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginTop: 12 }}
+          message={t('text.strategy.targetPendingOrder')}
+          description={t('text.strategy.targetPendingOrderDesc', { orderId: state.pendingOrderId })}
+        />
+      ) : null}
+      </>
     );
   };
 
@@ -259,6 +270,16 @@ export const TargetDetailModal = ({ strategy, visible, onClose }: TargetDetailMo
     { title: t('text.strategy.targetFromLevel'), dataIndex: 'fromLevel', key: 'fromLevel', width: 100 },
     { title: t('text.strategy.targetTargetLevel'), dataIndex: 'targetLevel', key: 'targetLevel', width: 90 },
     { title: t('text.strategy.targetToLevel'), dataIndex: 'toLevel', key: 'toLevel', width: 100 },
+    {
+      title: t('text.strategy.targetStatus'),
+      dataIndex: 'status',
+      key: 'status',
+      width: 100,
+      render: (v: string) => {
+        const color = v === 'SUCCESS' ? 'green' : v === 'PARTIAL' ? 'blue' : v === 'SKIPPED' ? 'orange' : 'red';
+        return <Tag color={color}>{v}</Tag>;
+      },
+    },
     {
       title: t('text.trading.quantity'),
       dataIndex: 'quantity',

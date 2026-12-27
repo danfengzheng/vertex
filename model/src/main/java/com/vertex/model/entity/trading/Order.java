@@ -81,6 +81,16 @@ public class Order extends BaseEntity {
     /** 是否仅减仓（合约平仓专用） */
     private boolean reduceOnly;
 
+    /**
+     * 是否减仓单（不是全平）。partial_close=1 表示减仓，0 表示开仓或全平。
+     * <p>
+     * 与 reduceOnly 的区别：reduceOnly 表示“只能平仓不能开仓”（交易所语义），
+     * partial_close 表示“只平一部分，不是把整个持仓平掉”（业务语义）。
+     * 全平单 reduceOnly=true 且 partial_close=0；减仓单 reduceOnly=true 且 partial_close=1。
+     * </p>
+     */
+    private boolean partialClose;
+
     /** 杠杆倍数（合约开仓专用，运行时从策略读取，不持久化）*/
     @TableField(exist = false)
     private Integer leverage;

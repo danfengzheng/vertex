@@ -45,8 +45,17 @@ class TargetStrategyServiceTest {
     private final ObjectProvider<IExchangeAccountService> accountProvider = mock(ObjectProvider.class);
     private final IExchangeAccountService accounts = mock(IExchangeAccountService.class);
     private final IPositionService positionService = mock(IPositionService.class);
+    private final com.vertex.service.strategy.config.TargetLiveProperties targetLiveProperties =
+            new com.vertex.service.strategy.config.TargetLiveProperties();
+    private final com.vertex.service.strategy.mapper.TargetStateRefMapper targetStateRefMapper =
+            mock(com.vertex.service.strategy.mapper.TargetStateRefMapper.class);
+    private final com.vertex.service.strategy.mapper.TargetRebalanceRefMapper targetRebalanceRefMapper =
+            mock(com.vertex.service.strategy.mapper.TargetRebalanceRefMapper.class);
+    private final com.vertex.service.strategy.mapper.OrderRefMapper orderRefMapper =
+            mock(com.vertex.service.strategy.mapper.OrderRefMapper.class);
     private final StrategyServiceImpl service =
-            new StrategyServiceImpl(strategyMapper, List.of(), warmup, positions, accountProvider);
+            new StrategyServiceImpl(strategyMapper, List.of(), warmup, positions, accountProvider,
+                    targetLiveProperties, targetStateRefMapper, targetRebalanceRefMapper, orderRefMapper);
 
     @BeforeEach
     void setUp() {

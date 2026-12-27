@@ -17,6 +17,12 @@ public class TradingProperties {
     /** 是否启用交易模块 */
     private boolean enabled = false;
 
+    /**
+     * 是否允许 TARGET（慢腿）策略走合约实盘。默认 false：
+     * 关闭时 LIVE 的 TARGET 在创建/修改/启用/开自动交易/执行处全部拒绝。
+     */
+    private boolean targetLiveEnabled = false;
+
     /** 默认执行模式 */
     private String defaultExecutionMode = "PAPER";
 

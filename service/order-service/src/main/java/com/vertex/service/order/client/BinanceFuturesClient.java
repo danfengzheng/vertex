@@ -7,6 +7,7 @@ import com.vertex.common.core.GlobalError;
 import com.vertex.common.core.exception.BizException;
 import com.vertex.model.entity.trading.MarginType;
 import com.vertex.model.entity.trading.MarketType;
+import com.vertex.model.entity.trading.PositionMode;
 import com.vertex.model.entity.trading.TrdExchangeSymbol;
 import com.vertex.service.order.cache.ExchangeSymbolCache;
 import com.vertex.service.order.config.TradingProperties;
@@ -46,6 +47,8 @@ public class BinanceFuturesClient {
     private static final String COINM_BASE = "https://dapi.binance.com";
     /** 币安错误码：订单不存在 */
     private static final int ORDER_NOT_FOUND = -2013;
+    /** 币安错误码：持仓方向与账户设置不符（发送的 positionSide 与账户持仓模式不一致） */
+    private static final int POSITION_MODE_MISMATCH = -4061;
 
     /** 交易对 stepSize 缓存（"USDM:BTCUSDT" → stepSize） */
     private final ConcurrentHashMap<String, BigDecimal> stepSizeCache = new ConcurrentHashMap<>();
@@ -121,7 +124,12 @@ public class BinanceFuturesClient {
             params.append("&timeInForce=").append(timeInForce);
             params.append("&price=").append(alignedPrice.stripTrailingZeros().toPlainString());
         }
-        if (isHedgeMode(apiKey, apiSecret, marketType)) {
+        Boolean hedgeMode = isHedgeMode(apiKey, apiSecret, marketType);
+        if (hedgeMode == null && !reduceOnly) {
+            // 开仓：持仓模式查不到且没有已知结果时不发单，避免按错误的模式开出仓位
+            throw new OrderNotSentException("查询账户持仓模式失败，本次开仓未发出");
+        }
+        if (Boolean.TRUE.equals(hedgeMode)) {
             // 对冲模式（Hedge/Dual Position Mode）：所有订单必须携带 positionSide，不支持 reduceOnly
             // 开仓：BUY → positionSide=LONG，SELL → positionSide=SHORT
             // 平仓：BUY（平空）→ positionSide=SHORT，SELL（平多）→ positionSide=LONG
@@ -157,7 +165,36 @@ public class BinanceFuturesClient {
                 .addHeader("X-MBX-APIKEY", apiKey)
                 .build();
 
-        return executeRequest(request, "placeOrder");
+        return placeOrderExecute(request);
+    }
+
+    /**
+     * 下单请求执行：收到 -4061（持仓方向与账户设置不符）时清掉持仓模式缓存，
+     * 下一次尝试会重新查询账户真实持仓模式（用户切换模式后无需重启即可恢复）。
+     */
+    private JSONObject placeOrderExecute(Request request) {
+        try {
+            return executeRequest(request, "placeOrder");
+        } catch (BizException e) {
+            if (isPositionModeMismatch(e.getMessage())) {
+                // 无法拿到本次请求的 apiKey/marketType，这里清空整个缓存：持仓模式缓存项极少（每账户一项），
+                // 直接清空比精确清一项更稳妥，代价只是多一次查询。
+                hedgeModeCache.clear();
+                log.warn("[Futures] Position mode mismatch (-4061), cleared hedge-mode cache for re-query");
+            }
+            throw e;
+        }
+    }
+
+    /** 订单确定没有发给交易所（发送前就放弃了） */
+    public static class OrderNotSentException extends BizException {
+        public OrderNotSentException(String message) {
+            super(GlobalError.TRADE_API_ERROR, message);
+        }
+    }
+
+    private static boolean isPositionModeMismatch(String message) {
+        return message != null && message.startsWith("[" + POSITION_MODE_MISMATCH + "]");
     }
 
     /**
@@ -464,6 +501,16 @@ public class BinanceFuturesClient {
 
     // ─── LOT_SIZE 对齐 ──────────────────────────────────────
 
+    /**
+     * 按交易对 stepSize 向下对齐数量（用于下单前把差额对齐，保证本地持仓数量与交易所一致）。
+     * 取不到 stepSize 时按 8 位小数向下截断返回原数量。
+     */
+    public BigDecimal alignQuantity(String symbol, BigDecimal quantity, MarketType marketType) {
+        String binanceSymbol = toBinanceSymbol(symbol);
+        String cacheKey = marketType.name() + ":" + binanceSymbol;
+        return alignToStepSize(cacheKey, binanceSymbol, baseUrl(marketType), marketType, quantity);
+    }
+
     private BigDecimal alignToStepSize(String cacheKey, String binanceSymbol,
                                         String base, MarketType marketType, BigDecimal quantity) {
         BigDecimal stepSize = getOrFetchStepSize(cacheKey, binanceSymbol, base, marketType);
@@ -591,33 +638,48 @@ public class BinanceFuturesClient {
      * 结果按 apiKey+marketType 缓存，避免重复调用。
      * <p>
      * 对冲模式下不支持 reduceOnly，平仓需使用 positionSide=LONG/SHORT。
-     * 查询失败时默认返回 false（单向模式），保持现有行为。
+     * 查询失败时不缓存（下次重新查询）并返回 null。
      */
-    private boolean isHedgeMode(String apiKey, String apiSecret, MarketType marketType) {
+    private Boolean isHedgeMode(String apiKey, String apiSecret, MarketType marketType) {
         String cacheKey = apiKey + ":" + marketType.name();
-        return hedgeModeCache.computeIfAbsent(cacheKey, k -> {
-            try {
-                String base = baseUrl(marketType);
-                String endpoint = marketType == MarketType.USDM
-                        ? "/fapi/v1/positionSide/dual"
-                        : "/dapi/v1/positionSide/dual";
-                long ts = System.currentTimeMillis();
-                String query = "timestamp=" + ts + "&recvWindow=" + properties.getBinance().getRecvWindow();
-                String sig = sign(query, apiSecret);
-                Request req = new Request.Builder()
-                        .url(base + endpoint + "?" + query + "&signature=" + sig)
-                        .get()
-                        .addHeader("X-MBX-APIKEY", apiKey)
-                        .build();
-                JSONObject resp = executeRequest(req, "getPositionMode");
-                boolean hedge = Boolean.TRUE.equals(resp.getBoolean("dualSidePosition"));
-                log.info("[Futures] Account position mode: {}", hedge ? "HEDGE" : "ONE-WAY");
-                return hedge;
-            } catch (Exception e) {
-                log.warn("[Futures] Failed to query position mode, assuming ONE-WAY: {}", e.getMessage());
-                return false;
-            }
-        });
+        Boolean cached = hedgeModeCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+        PositionMode mode = queryPositionMode(apiKey, apiSecret, marketType);
+        if (mode == PositionMode.UNKNOWN) {
+            return null;
+        }
+        return mode == PositionMode.HEDGE;
+    }
+
+    /**
+     * 不走缓存的持仓模式查询，返回三种结果：双向 / 单向 / 查询失败。
+     */
+    public PositionMode queryPositionMode(String apiKey, String apiSecret, MarketType marketType) {
+        try {
+            String base = baseUrl(marketType);
+            String endpoint = marketType == MarketType.USDM
+                    ? "/fapi/v1/positionSide/dual"
+                    : "/dapi/v1/positionSide/dual";
+            long ts = System.currentTimeMillis();
+            String query = "timestamp=" + ts + "&recvWindow=" + properties.getBinance().getRecvWindow();
+            String sig = sign(query, apiSecret);
+            Request req = new Request.Builder()
+                    .url(base + endpoint + "?" + query + "&signature=" + sig)
+                    .get()
+                    .addHeader("X-MBX-APIKEY", apiKey)
+                    .build();
+            JSONObject resp = executeRequest(req, "getPositionMode");
+            boolean hedge = Boolean.TRUE.equals(resp.getBoolean("dualSidePosition"));
+            log.info("[Futures] Account position mode: {}", hedge ? "HEDGE" : "ONE-WAY");
+            // 查到了就顺带刷新缓存：用户切换过模式时，随后的下单用的是最新结果
+            hedgeModeCache.put(apiKey + ":" + marketType.name(), hedge);
+            return hedge ? PositionMode.HEDGE : PositionMode.ONE_WAY;
+        } catch (Exception e) {
+            log.warn("[Futures] Failed to query position mode: {}", e.getMessage());
+            return PositionMode.UNKNOWN;
+        }
     }
 
     // ─── HTTP 辅助 ─────────────────────────────────────────

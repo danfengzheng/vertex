@@ -2,6 +2,7 @@ package com.vertex.model.vo.strategy;
 
 import com.vertex.model.dto.strategy.StrategyIndicatorConfig;
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.strategy.CapitalBase;
 import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.MarginType;
@@ -49,6 +50,8 @@ public class StrategyVO implements Serializable {
     private ExecutionMode executionMode;
     private Long accountId;
     private PositionSizing positionSizing;
+    /** 资金基数 AVAILABLE/EQUITY（仅 LIVE + PERCENT 生效） */
+    private CapitalBase capitalBase;
     private BigDecimal tradeQuantity;
     private BigDecimal positionRatio;
     private BigDecimal initialCapital;

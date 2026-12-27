@@ -199,7 +199,11 @@ class V48ScriptTest {
                 .id(42L).marketType(MarketType.USDM).build());
         when(mapper.selectById(SLOW_ID)).thenReturn(strategy);
         when(positions.getIfAvailable()).thenReturn(mock(IPositionService.class));
-        StrategyServiceImpl service = new StrategyServiceImpl(mapper, List.of(), warmup, positions, accounts);
+        StrategyServiceImpl service = new StrategyServiceImpl(mapper, List.of(), warmup, positions, accounts,
+                new com.vertex.service.strategy.config.TargetLiveProperties(),
+                mock(com.vertex.service.strategy.mapper.TargetStateRefMapper.class),
+                mock(com.vertex.service.strategy.mapper.TargetRebalanceRefMapper.class),
+                mock(com.vertex.service.strategy.mapper.OrderRefMapper.class));
 
         assertDoesNotThrow(() -> service.enable(SLOW_ID), "慢腿字段应能通过后端 TARGET 校验");
         assertEquals(1, strategy.getEnabled());

@@ -113,6 +113,8 @@ vertex:
   trading:
     enabled: true
     default-execution-mode: PAPER
+    # 是否允许 TARGET（慢腿）策略走合约实盘；执行前须先跑 sql/V49_target_live.sql
+    target-live-enabled: false
     binance:
       api-url: https://api.binance.com
       recv-window: 5000

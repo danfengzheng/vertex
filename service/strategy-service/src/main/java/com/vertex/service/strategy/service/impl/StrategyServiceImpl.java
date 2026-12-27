@@ -18,16 +18,24 @@ import com.vertex.model.dto.strategy.StrategyQueryDTO;
 import com.vertex.model.dto.strategy.StrategyUpdateDTO;
 import com.vertex.model.entity.strategy.IndicatorType;
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.model.entity.strategy.CapitalBase;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.strategy.StrategyType;
+import com.vertex.model.entity.strategy.TargetRebalance;
+import com.vertex.model.entity.strategy.TargetState;
 import com.vertex.model.entity.trading.ExecutionMode;
+import com.vertex.model.entity.trading.PositionMode;
 import com.vertex.model.entity.trading.PositionSizing;
 import com.vertex.model.entity.trading.MarketType;
 import com.vertex.model.entity.trading.TradeMode;
 import com.vertex.model.vo.strategy.StrategyVO;
 import com.vertex.model.vo.trading.ExchangeAccountVO;
 import com.vertex.service.quote.source.QuoteDataSource;
+import com.vertex.service.strategy.config.TargetLiveProperties;
+import com.vertex.service.strategy.mapper.OrderRefMapper;
 import com.vertex.service.strategy.mapper.StrategyMapper;
+import com.vertex.service.strategy.mapper.TargetRebalanceRefMapper;
+import com.vertex.service.strategy.mapper.TargetStateRefMapper;
 import com.vertex.service.strategy.service.StrategyDataWarmupService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -53,6 +61,12 @@ public class StrategyServiceImpl implements IStrategyService {
     private final ObjectProvider<IPositionService> positionService;
     /** 交易所账户服务：校验 TARGET 策略关联的是合约账户时使用（交易模块未启用时取不到） */
     private final ObjectProvider<IExchangeAccountService> accountServiceProvider;
+    /** TARGET 实盘开关（与 order-service 的 vertex.trading.target-live-enabled 同源） */
+    private final TargetLiveProperties targetLiveProperties;
+    /** 只读引用（本模块不写这些表）：用于删除/切换模式前的“是否有状态/调仓/订单”校验 */
+    private final TargetStateRefMapper targetStateRefMapper;
+    private final TargetRebalanceRefMapper targetRebalanceRefMapper;
+    private final OrderRefMapper orderRefMapper;
 
     @Override
     public Long create(StrategyCreateDTO dto) {
@@ -96,6 +110,7 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setExecutionMode(dto.getExecutionMode());
         strategy.setAccountId(dto.getAccountId());
         strategy.setPositionSizing(dto.getPositionSizing());
+        strategy.setCapitalBase(CapitalBase.normalize(dto.getCapitalBase()));
         strategy.setTradeQuantity(dto.getTradeQuantity());
         strategy.setPositionRatio(dto.getPositionRatio());
         strategy.setInitialCapital(dto.getInitialCapital());
@@ -156,6 +171,16 @@ public class StrategyServiceImpl implements IStrategyService {
 
         rejectIfTradingTargetChangedWithOpenPosition(strategy, dto);
 
+        // TARGET 已有状态/调仓记录/订单时，禁止在 PAPER 与 LIVE 之间切换
+        // 有过状态或调仓记录的，即使类型被改来改去也不能切换
+        if (dto.getExecutionMode() != null
+                && dto.getExecutionMode() != strategy.getExecutionMode()
+                && (StrategyType.isTarget(strategy.getStrategyType())
+                        ? hasTargetHistory(strategy.getId()) : hasTargetRecords(strategy.getId()))) {
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(),
+                    "该 TARGET 策略已有状态、调仓记录或订单，不能在模拟盘和实盘之间切换，请复制一个新策略");
+        }
+
         // 策略类型：传 null 不修改。改成 TARGET 后指标配置固定为 []；改回 SIGNAL 必须同时给出指标配置
         StrategyType newType = dto.getStrategyType() != null
                 ? dto.getStrategyType() : StrategyType.normalize(strategy.getStrategyType());
@@ -179,6 +204,7 @@ public class StrategyServiceImpl implements IStrategyService {
         if (dto.getExecutionMode() != null) strategy.setExecutionMode(dto.getExecutionMode());
         if (dto.getAccountId() != null) strategy.setAccountId(dto.getAccountId());
         if (dto.getPositionSizing() != null) strategy.setPositionSizing(dto.getPositionSizing());
+        if (dto.getCapitalBase() != null) strategy.setCapitalBase(dto.getCapitalBase());
         if (dto.getTradeQuantity() != null) strategy.setTradeQuantity(dto.getTradeQuantity());
         if (dto.getPositionRatio() != null) strategy.setPositionRatio(dto.getPositionRatio());
         if (dto.getInitialCapital() != null) strategy.setInitialCapital(dto.getInitialCapital());
@@ -230,10 +256,18 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setEmaTrailBufferPct(dto.getEmaTrailBufferPct());
         strategy.setEmaTrailingEnabled(dto.getEmaTrailingEnabled());
 
+        boolean liveEnabled = Integer.valueOf(1).equals(strategy.getEnabled())
+                && strategy.getExecutionMode() == ExecutionMode.LIVE;
         if (newType == StrategyType.TARGET) {
             normalizeTargetDefaults(strategy);
-            // TARGET 的全部约束按修改后的配置重新校验（包括不能改成 LIVE）
+            // TARGET 的全部约束按修改后的配置重新校验（含 LIVE 要求 USDM/USDT）
             validateTargetStrategy(strategy);
+            // 已启用的实盘策略被「修改」改杠杆/保证金/账户/交易对/改成 LIVE 时，不能绕过启用校验
+            if (liveEnabled) {
+                validateTargetLiveEnable(strategy);
+            }
+        } else if (liveEnabled) {
+            validateSignalLiveConsistency(strategy);
         }
 
         strategyMapper.updateById(strategy);
@@ -249,10 +283,13 @@ public class StrategyServiceImpl implements IStrategyService {
                 || isChanged(current.getSymbol(), dto.getSymbol());
         if (!changed) return;
         IPositionService service = positionService.getIfAvailable();
-        if (service != null && service.hasOpenPosition(current.getId())) {
+        boolean hasPosition = service != null && service.hasOpenPosition(current.getId());
+        // 未确认订单只拦 TARGET；SIGNAL 改账户/交易对/类型只按 open position 限制（保持原样）
+        boolean hasUnconfirmed = StrategyType.isTarget(current.getStrategyType()) && hasUnconfirmedOrder(current.getId());
+        if (hasPosition || hasUnconfirmed) {
             if (typeChanged) {
                 throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION.getCode(),
-                        "策略有未平仓持仓，不能修改策略类型，请先平仓");
+                        "策略有未平仓持仓或未确认订单，不能修改策略类型，请先平仓");
             }
             throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION);
         }
@@ -268,6 +305,14 @@ public class StrategyServiceImpl implements IStrategyService {
         Strategy strategy = strategyMapper.selectById(id);
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
+        }
+        // 删除限制只对 TARGET 生效（SIGNAL 删除保持原样）
+        if (StrategyType.isTarget(strategy.getStrategyType())) {
+            IPositionService posService = positionService.getIfAvailable();
+            if ((posService != null && posService.hasOpenPosition(id)) || hasUnconfirmedOrder(id)) {
+                throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION.getCode(),
+                        "策略有未平仓持仓或未确认订单，不能删除");
+            }
         }
         // 软删除前先重命名，释放 uk_name(name, deleted) 中的名称占用。
         // 若不重命名：create → delete → create(同名) → delete(同名) 时，
@@ -311,9 +356,12 @@ public class StrategyServiceImpl implements IStrategyService {
         copy.setAutoTrade(source.getAutoTrade());
         copy.setMinSignalStrength(source.getMinSignalStrength());
         copy.setTradeMode(source.getTradeMode());
-        copy.setExecutionMode(source.getExecutionMode());
+        // TARGET 副本固定为 PAPER 且未启用（enabled 已在上面置 0）
+        copy.setExecutionMode(StrategyType.isTarget(copy.getStrategyType())
+                ? ExecutionMode.PAPER : source.getExecutionMode());
         copy.setAccountId(source.getAccountId());
         copy.setPositionSizing(source.getPositionSizing());
+        copy.setCapitalBase(CapitalBase.normalize(source.getCapitalBase()));
         copy.setTradeQuantity(source.getTradeQuantity());
         copy.setPositionRatio(source.getPositionRatio());
         copy.setInitialCapital(source.getInitialCapital());
@@ -404,8 +452,11 @@ public class StrategyServiceImpl implements IStrategyService {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
         }
         if (StrategyType.isTarget(strategy.getStrategyType())) {
-            // 启用前再校验一次（包括 TARGET 不允许 LIVE）
+            // 启用前再校验一次（包括 TARGET 不允许 LIVE、LIVE 要求双向持仓和两腿一致）
             validateTargetStrategy(strategy);
+            validateTargetLiveEnable(strategy);
+        } else {
+            validateSignalLiveConsistency(strategy);
         }
         strategy.setEnabled(1);
         strategyMapper.updateById(strategy);
@@ -503,8 +554,13 @@ public class StrategyServiceImpl implements IStrategyService {
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
         }
-        if (autoTrade == 1 && StrategyType.isTarget(strategy.getStrategyType())) {
-            validateTargetStrategy(strategy);
+        if (autoTrade == 1) {
+            if (StrategyType.isTarget(strategy.getStrategyType())) {
+                validateTargetStrategy(strategy);
+                validateTargetLiveEnable(strategy);
+            } else {
+                validateSignalLiveConsistency(strategy);
+            }
         }
         strategy.setAutoTrade(autoTrade);
         strategyMapper.updateById(strategy);
@@ -707,7 +763,12 @@ public class StrategyServiceImpl implements IStrategyService {
         if (s.getInterval() != KLineInterval.H4) {
             throw targetParam("TARGET 策略的 K 线周期必须是 H4");
         }
-        if (s.getExecutionMode() != ExecutionMode.PAPER) {
+        boolean live = s.getExecutionMode() == ExecutionMode.LIVE;
+        if (s.getExecutionMode() != ExecutionMode.PAPER && !live) {
+            throw targetParam("TARGET 策略的执行模式必须是 PAPER 或 LIVE");
+        }
+        if (live && !targetLiveProperties.isTargetLiveEnabled()) {
+            // 开关关闭：LIVE 的 TARGET 仍然全部拒绝（与执行处的独立检查一致）
             throw targetParam("TARGET 策略只支持模拟盘（PAPER），不支持实盘（LIVE）");
         }
         if (s.getTradeMode() != TradeMode.AUTO) {
@@ -735,6 +796,15 @@ public class StrategyServiceImpl implements IStrategyService {
         }
         if (accountMarketType == null || !accountMarketType.isFutures()) {
             throw targetParam("TARGET 策略必须关联合约账户（USDM / COINM）");
+        }
+        if (live) {
+            // 实盘 TARGET：USDM 账户 + 报价资产 USDT（慢腿用 USDT 计价）
+            if (accountMarketType != MarketType.USDM) {
+                throw targetParam("实盘 TARGET 策略必须关联 USDM 合约账户，不支持 COINM");
+            }
+            if (s.getSymbol() == null || !s.getSymbol().toUpperCase().endsWith("USDT")) {
+                throw targetParam("实盘 TARGET 策略的报价资产必须是 USDT");
+            }
         }
         if (s.getLeverage() == null || s.getLeverage() < 1) {
             throw targetParam("TARGET 策略的杠杆必须大于等于 1");
@@ -776,6 +846,101 @@ public class StrategyServiceImpl implements IStrategyService {
         if (s.getPauseOnStopLoss() != null && s.getPauseOnStopLoss() != 0) {
             throw targetParam("TARGET 策略不能开启止损后暂停");
         }
+    }
+
+    /**
+     * 启用 / 开自动交易 LIVE TARGET 前的额外校验：
+     * ① 不走缓存确认账户是双向持仓（单向或查询失败都拒绝，提示用户自行切换）；
+     * ② 同账户同交易对的其他已启用 LIVE 策略，杠杆和保证金模式必须一致。
+     */
+    private void validateTargetLiveEnable(Strategy s) {
+        if (s.getExecutionMode() != ExecutionMode.LIVE) {
+            return;
+        }
+        IExchangeAccountService accountService = accountServiceProvider == null
+                ? null : accountServiceProvider.getIfAvailable();
+        if (accountService == null) {
+            throw targetParam("交易服务不可用，无法确认账户持仓模式");
+        }
+        PositionMode mode = accountService.getPositionMode(s.getAccountId());
+        if (mode != PositionMode.HEDGE) {
+            throw targetParam("启用实盘 TARGET 前账户必须是双向持仓，请到币安把该账户切换为双向持仓模式");
+        }
+        validateTargetLiveConsistency(s);
+    }
+
+    /** 同账户同交易对的其他已启用 LIVE 策略，杠杆和保证金模式必须与本策略一致（币安按交易对设置，两腿共用） */
+    private void validateTargetLiveConsistency(Strategy s) {
+        List<Strategy> others = strategyMapper.selectList(new LambdaQueryWrapper<Strategy>()
+                .eq(Strategy::getAccountId, s.getAccountId())
+                .eq(Strategy::getSymbol, s.getSymbol())
+                .eq(Strategy::getEnabled, 1)
+                .eq(Strategy::getExecutionMode, ExecutionMode.LIVE)
+                .eq(Strategy::getDeleted, 0)
+                .ne(Strategy::getId, s.getId()));
+        for (Strategy other : others) {
+            // 杠杆 null 与 1、保证金 null 与 ISOLATED 实际相同，比较前先归一
+            boolean leverageSame = normalizeLeverage(other.getLeverage()) == normalizeLeverage(s.getLeverage());
+            boolean marginSame = normalizeMargin(other.getMarginType()) == normalizeMargin(s.getMarginType());
+            if (!leverageSame || !marginSame) {
+                throw targetParam("同账户同交易对已有启用的实盘策略 [" + other.getName() + "]"
+                        + "（杠杆 " + other.getLeverage() + "、保证金 " + other.getMarginType() + "），"
+                        + "币安按交易对设置杠杆和保证金模式，两腿必须一致");
+            }
+        }
+    }
+
+    private static int normalizeLeverage(Integer leverage) {
+        return leverage == null ? 1 : leverage;
+    }
+
+    private static com.vertex.model.entity.trading.MarginType normalizeMargin(com.vertex.model.entity.trading.MarginType marginType) {
+        return marginType == null ? com.vertex.model.entity.trading.MarginType.ISOLATED : marginType;
+    }
+
+    /** 反向检查：启用 / 修改 LIVE SIGNAL 策略时，若同账户同交易对已有启用的 LIVE TARGET，也做杠杆/保证金一致性检查 */
+    private void validateSignalLiveConsistency(Strategy s) {
+        if (s.getExecutionMode() != ExecutionMode.LIVE) {
+            return;
+        }
+        Long hasLiveTarget = strategyMapper.selectCount(new LambdaQueryWrapper<Strategy>()
+                .eq(Strategy::getAccountId, s.getAccountId())
+                .eq(Strategy::getSymbol, s.getSymbol())
+                .eq(Strategy::getStrategyType, StrategyType.TARGET)
+                .eq(Strategy::getEnabled, 1)
+                .eq(Strategy::getExecutionMode, ExecutionMode.LIVE)
+                .eq(Strategy::getDeleted, 0)
+                .ne(Strategy::getId, s.getId()));
+        if (hasLiveTarget == null || hasLiveTarget == 0) {
+            return;
+        }
+        validateTargetLiveConsistency(s);
+    }
+
+    /** TARGET 策略是否已有状态 / 调仓记录 / 订单（用于禁止在 PAPER-LIVE 之间切换） */
+    private boolean hasTargetHistory(Long strategyId) {
+        if (strategyId == null) return false;
+        if (hasTargetRecords(strategyId)) return true;
+        Long orders = orderRefMapper.selectCount(new LambdaQueryWrapper<com.vertex.model.entity.trading.Order>()
+                .eq(com.vertex.model.entity.trading.Order::getStrategyId, strategyId));
+        return orders != null && orders > 0;
+    }
+
+    private boolean hasTargetRecords(Long strategyId) {
+        if (targetStateRefMapper.selectById(strategyId) != null) return true;
+        Long rebalances = targetRebalanceRefMapper.selectCount(new LambdaQueryWrapper<TargetRebalance>()
+                .eq(TargetRebalance::getStrategyId, strategyId));
+        return rebalances != null && rebalances > 0;
+    }
+
+    /** 策略是否还有未确认（SUBMITTED）订单 */
+    private boolean hasUnconfirmedOrder(Long strategyId) {
+        if (strategyId == null) return false;
+        Long orders = orderRefMapper.selectCount(new LambdaQueryWrapper<com.vertex.model.entity.trading.Order>()
+                .eq(com.vertex.model.entity.trading.Order::getStrategyId, strategyId)
+                .eq(com.vertex.model.entity.trading.Order::getStatus, com.vertex.model.entity.trading.OrderStatus.SUBMITTED)
+                .eq(com.vertex.model.entity.trading.Order::getDeleted, 0));
+        return orders != null && orders > 0;
     }
 
     /** 数值型开关必须为空或 0 */

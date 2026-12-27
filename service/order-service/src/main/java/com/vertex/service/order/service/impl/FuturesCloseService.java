@@ -47,10 +47,17 @@ public class FuturesCloseService {
     private final PositionMapper positionMapper;
     private final CompositeTradeNotifier notifier;
 
-    private enum Lookup { FINAL, NOT_FOUND, UNRESOLVED }
+    enum Lookup { FINAL, NOT_FOUND, UNRESOLVED }
 
     /** 提交平仓单，确认没有成交时才重试 */
     public void execute(Order order, String apiKey, String apiSecret) {
+        execute(order, apiKey, apiSecret, false);
+    }
+
+    /**
+     * @param quiet true 时不发告警：TARGET 平仓的后续重试由调用方按固定间隔去重告警，避免刷屏
+     */
+    void execute(Order order, String apiKey, String apiSecret, boolean quiet) {
         String firstError = null;
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             String error = null;
@@ -62,7 +69,7 @@ public class FuturesCloseService {
                         order.getSide().name(), order.getOrderType().name(), order.getQuantity(),
                         order.getPrice(), true, order.getMarketType(), order.getClientOrderId());
                 if (applyIfTerminal(order, result)) {
-                    reportFinal(order, firstError);
+                    reportFinal(order, firstError, quiet);
                     return;
                 }
             } catch (Exception e) {
@@ -71,7 +78,7 @@ public class FuturesCloseService {
                         order.getClientOrderId(), attempt, MAX_ATTEMPTS, error);
                 if (firstError == null) {
                     firstError = error;
-                    notifier.notifyCloseFailureAsync(order, "ATTEMPT_FAILED",
+                    alert(quiet, order, "ATTEMPT_FAILED",
                             "第 1 次平仓请求异常，正在按订单号核实结果。错误: " + error);
                 }
             }
@@ -89,13 +96,13 @@ public class FuturesCloseService {
                 lookup = Lookup.UNRESOLVED;
             }
             if (lookup == Lookup.FINAL) {
-                reportFinal(order, firstError);
+                reportFinal(order, firstError, quiet);
                 return;
             }
             if (lookup == Lookup.UNRESOLVED) {
                 order.setStatus(OrderStatus.SUBMITTED);
                 order.setErrorMsg("平仓结果待确认");
-                notifier.notifyCloseFailureAsync(order, "FINAL_GIVEUP",
+                alert(quiet, order, "FINAL_GIVEUP",
                         "平仓单结果暂时无法确认，为避免重复平仓不再自动下单，系统会继续查单。请在币安核对 "
                                 + order.getSymbol() + "，订单号 " + order.getClientOrderId());
                 return;
@@ -103,14 +110,14 @@ public class FuturesCloseService {
 
             // 确认订单没有进入交易所。可能是仓位已在交易所侧消失（手动平仓 / 强平）
             if (markIfClosedExternally(order, apiKey, apiSecret)) {
-                notifier.notifyCloseFailureAsync(order, "RECONCILED",
+                alert(quiet, order, "RECONCILED",
                         "交易所已无该方向仓位（可能已手动平仓或强平），本地持仓同步关闭，盈亏按标记价估算");
                 return;
             }
         }
         order.setStatus(OrderStatus.REJECTED);
         order.setErrorMsg(firstError);
-        notifier.notifyCloseFailureAsync(order, "FINAL_GIVEUP",
+        alert(quiet, order, "FINAL_GIVEUP",
                 "重试 " + MAX_ATTEMPTS + " 次均未成交，请立即在币安手动处理 " + order.getSymbol()
                         + "。首次错误: " + firstError);
     }
@@ -131,22 +138,26 @@ public class FuturesCloseService {
         return applyIfTerminal(order, remote);
     }
 
-    private void reportFinal(Order order, String firstError) {
+    private void alert(boolean quiet, Order order, String stage, String message) {
+        if (!quiet) notifier.notifyCloseFailureAsync(order, stage, message);
+    }
+
+    private void reportFinal(Order order, String firstError, boolean quiet) {
         if (order.getStatus() == OrderStatus.REJECTED) {
-            notifier.notifyCloseFailureAsync(order, "FINAL_GIVEUP",
+            alert(quiet, order, "FINAL_GIVEUP",
                     "平仓单未成交: " + order.getErrorMsg() + "，请在币安核对 " + order.getSymbol());
         } else if (order.getFilledQuantity().compareTo(order.getQuantity()) < 0) {
             log.warn("[Close] Order {} filled {} of {}", order.getClientOrderId(),
                     order.getFilledQuantity(), order.getQuantity());
         }
         if (firstError != null && order.getStatus() == OrderStatus.FILLED) {
-            notifier.notifyCloseFailureAsync(order, "RECONCILED",
+            alert(quiet, order, "RECONCILED",
                     "已确认平仓单成交 " + order.getFilledQuantity() + "。首次错误: " + firstError);
         }
     }
 
     /** 交易所明确拒单（错误信息形如 "[-2022] ..."），订单一定没有成交 */
-    private static boolean isDefinitiveRejection(String error) {
+    static boolean isDefinitiveRejection(String error) {
         if (error == null || !error.startsWith("[-")) return false;
         int end = error.indexOf(']');
         return end > 0 && !AMBIGUOUS_CODES.contains(error.substring(1, end));
@@ -157,7 +168,7 @@ public class FuturesCloseService {
         Thread.sleep(millis);
     }
 
-    private Lookup confirm(Order order, String apiKey, String apiSecret, long elapsedMs)
+    Lookup confirm(Order order, String apiKey, String apiSecret, long elapsedMs)
             throws InterruptedException {
         int notFound = 0;
         for (long delay : CONFIRM_DELAYS_MS) {
@@ -180,7 +191,7 @@ public class FuturesCloseService {
     }
 
     /** 订单已终结则写入最终状态与成交；仍在成交返回 false */
-    private boolean applyIfTerminal(Order order, JSONObject remote) {
+    boolean applyIfTerminal(Order order, JSONObject remote) {
         if (remote.getString("orderId") != null) {
             order.setExchangeOrderId(remote.getString("orderId"));
         }
@@ -201,8 +212,9 @@ public class FuturesCloseService {
         }
         if (price == null) return false; // 有成交但取不到价格，留待下次对账
         // 全平单完全成交但数量略小：交易所按步长截断了本地数量。按全部平掉记账，
-        // 否则会留下低于步长、永远无法平掉的残余持仓
-        boolean fullClose = order.getTakeProfitStage() == null && "FILLED".equals(status);
+        // 否则会留下低于步长、永远无法平掉的残余持仓。
+        // 减仓单（partial_close=1，含分阶段止盈）不是全平，必须按交易所真实成交量入账。
+        boolean fullClose = order.isReduceOnly() && !order.isPartialClose() && "FILLED".equals(status);
         order.setStatus(OrderStatus.FILLED);
         order.setFilledQuantity(fullClose ? order.getQuantity() : executed);
         order.setFilledPrice(price);
@@ -218,24 +230,35 @@ public class FuturesCloseService {
      */
     private boolean markIfClosedExternally(Order order, String apiKey, String apiSecret) {
         try {
-            if (remoteQuantity(order, apiKey, apiSecret).signum() > 0) return false;
-            Long others = positionMapper.selectCount(new LambdaQueryWrapper<Position>()
+            RemotePosition remote = remotePosition(order, apiKey, apiSecret);
+            if (remote.quantity().signum() > 0) return false;
+            PositionSide closedSide = closedSide(order);
+            LambdaQueryWrapper<Position> othersQuery = new LambdaQueryWrapper<Position>()
                     .eq(Position::getAccountId, order.getAccountId())
                     .eq(Position::getSymbol, order.getSymbol())
                     .eq(Position::getStatus, PositionStatus.OPEN)
-                    .eq(Position::getTradeMode, ExecutionMode.LIVE)
-                    .and(w -> w.ne(Position::getStrategyId, order.getStrategyId())
-                            .or().isNull(Position::getStrategyId)
-                            .or().ne(Position::getSide, closedSide(order))));
+                    .eq(Position::getTradeMode, ExecutionMode.LIVE);
+            if (remote.hedge()) {
+                // 双向持仓：只有同方向的其他实盘持仓才妨碍判断（反方向互不影响）
+                othersQuery.eq(Position::getSide, closedSide)
+                        .and(w -> w.ne(Position::getStrategyId, order.getStrategyId())
+                                .or().isNull(Position::getStrategyId));
+            } else {
+                // 单向（BOTH）：逻辑不变（反方向持仓会互相抵消，净仓位为 0 不代表这笔已平）
+                othersQuery.and(w -> w.ne(Position::getStrategyId, order.getStrategyId())
+                        .or().isNull(Position::getStrategyId)
+                        .or().ne(Position::getSide, closedSide));
+            }
+            Long others = positionMapper.selectCount(othersQuery);
             if (others != null && others > 0) {
                 log.warn("[Close] No remote {} for {} but {} other live positions exist, not closing locally",
-                        closedSide(order), order.getSymbol(), others);
+                        closedSide, order.getSymbol(), others);
                 return false;
             }
             BigDecimal price = markPrice(order);
             if (price == null) return false;
             order.setStatus(OrderStatus.FILLED);
-            order.setFilledQuantity(order.getQuantity());
+            order.setFilledQuantity(externallyClosedQuantity(order));
             order.setFilledPrice(price);
             order.setErrorMsg("交易所已无仓位，本地同步关闭");
             return true;
@@ -245,16 +268,33 @@ public class FuturesCloseService {
         }
     }
 
+    /** TARGET 减仓单发现交易所已无仓位时，本地整笔持仓都已不存在，不能只按减仓量入账 */
+    private BigDecimal externallyClosedQuantity(Order order) {
+        if (!order.isPartialClose() || order.getClientOrderId() == null
+                || !order.getClientOrderId().startsWith(LiveTargetRebalanceTransaction.ORDER_ID_PREFIX)) {
+            return order.getQuantity();
+        }
+        Position local = positionMapper.selectOne(new LambdaQueryWrapper<Position>()
+                .eq(Position::getStrategyId, order.getStrategyId())
+                .eq(Position::getAccountId, order.getAccountId())
+                .eq(Position::getSymbol, order.getSymbol())
+                .eq(Position::getSide, closedSide(order))
+                .eq(Position::getStatus, PositionStatus.OPEN)
+                .last("LIMIT 1"));
+        return local == null ? order.getQuantity() : local.getQuantity().max(order.getQuantity());
+    }
+
     private static PositionSide closedSide(Order order) {
         return order.getSide() == OrderSide.SELL ? PositionSide.LONG : PositionSide.SHORT;
     }
 
-    /** 交易所上被平方向的仓位数量，兼容单向（BOTH，正负表示方向）与双向模式 */
-    private BigDecimal remoteQuantity(Order order, String apiKey, String apiSecret) {
+    /** 交易所上被平方向的仓位数量 + 是否为双向持仓模式（兼容单向 BOTH 与双向 LONG/SHORT） */
+    private RemotePosition remotePosition(Order order, String apiKey, String apiSecret) {
         JSONArray positions = client.getPositionRisk(apiKey, apiSecret, order.getSymbol(), order.getMarketType());
         if (positions == null) throw new IllegalStateException("empty positionRisk response");
         String symbol = order.getSymbol().replace("-", "");
         boolean isLong = closedSide(order) == PositionSide.LONG;
+        boolean hedge = false;
         BigDecimal total = BigDecimal.ZERO;
         for (int i = 0; i < positions.size(); i++) {
             JSONObject p = positions.getJSONObject(i);
@@ -263,12 +303,17 @@ public class FuturesCloseService {
             String side = p.getString("positionSide");
             if (side == null || "BOTH".equals(side)) {
                 total = total.add((isLong ? amt : amt.negate()).max(BigDecimal.ZERO));
-            } else if (closedSide(order).name().equals(side)) {
-                total = total.add(amt.abs());
+            } else {
+                hedge = true;
+                if (closedSide(order).name().equals(side)) {
+                    total = total.add(amt.abs());
+                }
             }
         }
-        return total;
+        return new RemotePosition(total, hedge);
     }
+
+    private record RemotePosition(BigDecimal quantity, boolean hedge) {}
 
     private BigDecimal markPrice(Order order) {
         try {

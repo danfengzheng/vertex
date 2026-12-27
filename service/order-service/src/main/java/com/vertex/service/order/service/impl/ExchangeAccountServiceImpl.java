@@ -12,6 +12,7 @@ import com.vertex.model.dto.trading.ExchangeAccountCreateDTO;
 import com.vertex.model.dto.trading.ExchangeAccountUpdateDTO;
 import com.vertex.model.entity.trading.ExchangeAccount;
 import com.vertex.model.entity.trading.MarketType;
+import com.vertex.model.entity.trading.PositionMode;
 import com.vertex.model.vo.trading.AssetBalanceVO;
 import com.vertex.model.vo.trading.ExchangeAccountVO;
 import com.vertex.service.order.client.BinanceFuturesClient;
@@ -271,6 +272,63 @@ public class ExchangeAccountServiceImpl implements IExchangeAccountService {
             throw new BizException(GlobalError.ACCOUNT_DISABLED);
         }
         return account;
+    }
+
+    /**
+     * 不走缓存查询账户的合约持仓模式（双向 / 单向 / 查询失败）。
+     * 账户不存在、禁用或非合约账户时返回 UNKNOWN。
+     */
+    @Override
+    public PositionMode getPositionMode(Long accountId) {
+        try {
+            ExchangeAccount account = accountMapper.selectById(accountId);
+            if (account == null || account.getStatus() == 0) {
+                return PositionMode.UNKNOWN;
+            }
+            MarketType marketType = account.getMarketType();
+            if (marketType == null || !marketType.isFutures()) {
+                return PositionMode.UNKNOWN;
+            }
+            String apiKey    = cryptoService.decrypt(account.getApiKey());
+            String apiSecret = cryptoService.decrypt(account.getApiSecret());
+            return binanceFuturesClient.queryPositionMode(apiKey, apiSecret, marketType);
+        } catch (Exception e) {
+            log.warn("Failed to query position mode for account {}: {}", accountId, e.getMessage());
+            return PositionMode.UNKNOWN;
+        }
+    }
+
+    /**
+     * 查询指定合约账户中某资产的保证金余额（marginBalance = 钱包余额 + 未实现盈亏）。
+     * 用于总权益（EQUITY）仓位基数。查询失败返回 null（调用方不下单）。
+     */
+    public BigDecimal getMarginBalance(Long accountId, String asset) {
+        try {
+            ExchangeAccount account = accountMapper.selectById(accountId);
+            if (account == null || account.getStatus() == 0) return null;
+
+            String apiKey    = cryptoService.decrypt(account.getApiKey());
+            String apiSecret = cryptoService.decrypt(account.getApiSecret());
+
+            MarketType marketType = account.getMarketType();
+            if (marketType == null || !marketType.isFutures()) return null;
+
+            JSONObject accountData = binanceFuturesClient.getAccount(apiKey, apiSecret, marketType);
+            JSONArray assets = accountData.getJSONArray("assets");
+            if (assets != null) {
+                for (int i = 0; i < assets.size(); i++) {
+                    JSONObject a = assets.getJSONObject(i);
+                    if (asset.equalsIgnoreCase(a.getString("asset"))) {
+                        return a.getBigDecimal("marginBalance");
+                    }
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            log.warn("Failed to query margin balance for account {}, asset {}: {}",
+                    accountId, asset, e.getMessage());
+            return null;
+        }
     }
 
     /**

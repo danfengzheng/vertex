@@ -106,57 +106,28 @@ public class TargetRebalanceTransaction {
         if (state.getExecutedLevel() == null) state.setExecutedLevel(0);
         if (state.getStopLocked() == null) state.setStopLocked(false);
 
-        long lastBarTime = state.getLastBarTime() == null ? Long.MIN_VALUE : state.getLastBarTime();
-        List<TargetBarLevel> pending = levels.stream()
-                .filter(level -> level.barTime() > lastBarTime)
-                .sorted(Comparator.comparingLong(TargetBarLevel::barTime))
-                .toList();
-        if (pending.isEmpty()) {
-            return Outcome.NOTHING;
-        }
-
         // 事务内重新读取持仓，看到的是与本次写入一致的数据
         Position position = openPosition(strategy);
 
-        int executed = state.getExecutedLevel();
-        boolean locked = state.getStopLocked();
-
-        // 已执行档数 > 0 但没有持仓：被止损或人工平掉。不依赖平仓回调，进程中途退出也不会漏判。
-        if (executed > 0 && position == null) {
+        if (state.getExecutedLevel() != null && state.getExecutedLevel() > 0 && position == null) {
+            // 已执行档数 > 0 但没有持仓：被止损或人工平掉。不依赖平仓回调，进程中途退出也不会漏判。
             log.info("[Target] 策略 [{}] 已执行档数 {} 但没有持仓，判定为被止损或人工平掉：档数归零并锁定",
-                    strategy.getName(), executed);
-            executed = 0;
-            locked = true;
+                    strategy.getName(), state.getExecutedLevel());
         }
 
-        // 中间各根只用来推进解锁；最后一根决定是否调仓
-        int latestRaw = 0;
-        for (int i = 0; i < pending.size(); i++) {
-            int raw = pending.get(i).targetLevel();
-            if (i == pending.size() - 1) {
-                latestRaw = raw;
-            } else if (locked && raw == 0) {
-                locked = false;
-                log.info("[Target] 策略 [{}] 错过的 K 线 {} 档数为 0，解除止损锁定（该次不开仓）",
-                        strategy.getName(), pending.get(i).barTime());
-            }
+        // 锁定/解锁、错过多根、只按最后一根调仓：与实盘共用同一份规则
+        TargetLevelResolver.Resolution r = TargetLevelResolver.resolve(state, levels, position != null);
+        if (r == null) {
+            return Outcome.NOTHING;
         }
-        int target;
-        if (locked) {
-            target = 0;
-            if (latestRaw == 0) {
-                locked = false;
-                log.info("[Target] 策略 [{}] K 线 {} 档数为 0，解除止损锁定（该次不开仓）",
-                        strategy.getName(), pending.get(pending.size() - 1).barTime());
-            }
-        } else {
-            target = latestRaw;
-        }
+        int fromLevel = r.fromLevel();
+        int target = r.target();
+        boolean locked = r.locked();
+        long barTime = r.barTime();
+        int latestRaw = r.latestRaw();
 
-        long barTime = pending.get(pending.size() - 1).barTime();
-        int fromLevel = executed;
-        if (target == executed) {
-            saveState(state, isNewState, executed, locked, barTime);
+        if (target == fromLevel) {
+            saveState(state, isNewState, fromLevel, locked, barTime);
             log.info("[Target] 策略 [{}] K 线 {} 档数 {} 与已执行档数相同，只更新 last_bar_time（锁定={}）",
                     strategy.getName(), barTime, target, locked);
             return new Outcome(null, fromLevel, target, false);
@@ -324,10 +295,17 @@ public class TargetRebalanceTransaction {
         }
         BigDecimal positionRatio = strategy.getPositionRatio() != null
                 ? strategy.getPositionRatio() : BigDecimal.ONE;
+        return quantityFromMargin(equity.multiply(positionRatio), target, strategy, price);
+    }
+
+    /** 由保证金算目标数量，模拟盘与实盘共用（实盘的保证金另受个人单笔最大资金限制） */
+    static BigDecimal quantityFromMargin(BigDecimal margin, int target, Strategy strategy, BigDecimal price) {
+        if (target <= 0 || margin.signum() <= 0 || price == null || price.signum() <= 0) {
+            return BigDecimal.ZERO;
+        }
         int leverage = strategy.getLeverage() != null ? strategy.getLeverage() : 1;
         BigDecimal feeRate = strategy.getFeeRate() != null ? strategy.getFeeRate() : BigDecimal.ZERO;
-        return equity.multiply(positionRatio)
-                .multiply(BigDecimal.valueOf(leverage))
+        return margin.multiply(BigDecimal.valueOf(leverage))
                 .multiply(AMOUNT_FACTOR)
                 .multiply(BigDecimal.ONE.subtract(feeRate))
                 .multiply(BigDecimal.valueOf(target))

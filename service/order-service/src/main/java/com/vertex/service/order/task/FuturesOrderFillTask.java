@@ -67,7 +67,7 @@ public class FuturesOrderFillTask {
         if (order.getStatus() != OrderStatus.SUBMITTED) {
             throw new IllegalArgumentException("订单状态为 " + order.getStatus() + "，仅 SUBMITTED 状态可同步");
         }
-        if (order.getExchangeOrderId() == null && !isTrackedClose(order)) {
+        if (order.getExchangeOrderId() == null && !isTrackedClose(order) && !isTargetOrder(order)) {
             throw new IllegalArgumentException("订单尚未提交到交易所，无 exchangeOrderId");
         }
         if (order.getMarketType() == null || !order.getMarketType().isFutures()) {
@@ -79,6 +79,7 @@ public class FuturesOrderFillTask {
 
     @Scheduled(fixedDelay = 15000)
     public void pollSubmittedFuturesOrders() {
+        tradeExecutionService.retryTargetExtraCloses();
         // 查询所有 SUBMITTED 状态的合约实盘订单（有 exchangeOrderId 说明已提交到 Binance）
         List<Order> orders = orderMapper.selectList(new LambdaQueryWrapper<Order>()
                 .eq(Order::getStatus, OrderStatus.SUBMITTED)
@@ -86,7 +87,9 @@ public class FuturesOrderFillTask {
                 .in(Order::getMarketType, MarketType.USDM, MarketType.COINM)
                 .and(w -> w.isNotNull(Order::getExchangeOrderId)
                         // 平仓单可能在拿到交易所订单号之前就超时，凭自定义订单号核实
-                        .or(c -> c.eq(Order::isReduceOnly, true).isNotNull(Order::getClientOrderId)))
+                        .or(c -> c.eq(Order::isReduceOnly, true).isNotNull(Order::getClientOrderId))
+                        // TARGET 加仓超时时同样没有交易所订单号
+                        .or().likeRight(Order::getClientOrderId, "vxt"))
                 .eq(Order::getDeleted, 0));
 
         if (orders.isEmpty()) {
@@ -108,7 +111,16 @@ public class FuturesOrderFillTask {
         return order.isReduceOnly() && order.getClientOrderId() != null;
     }
 
+    private static boolean isTargetOrder(Order order) {
+        return order.getClientOrderId() != null && order.getClientOrderId().startsWith("vxt");
+    }
+
     private void pollSingleOrder(Order order) {
+        // TARGET 订单走 TARGET 的核实方法（拿策略锁/持仓锁；部分成交不算终态，也不按旧规则设止损）
+        if (isTargetOrder(order)) {
+            tradeExecutionService.reconcileTargetOrder(order);
+            return;
+        }
         if (isTrackedClose(order)) {
             tradeExecutionService.reconcileCloseOrder(order);
             return;

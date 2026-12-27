@@ -24,6 +24,10 @@ class StrategyUpdateGuardTest {
     @Mock private StrategyDataWarmupService dataWarmupService;
     @Mock private ObjectProvider<IPositionService> positionService;
     @Mock private IPositionService positions;
+    @Mock private com.vertex.service.strategy.config.TargetLiveProperties targetLiveProperties;
+    @Mock private com.vertex.service.strategy.mapper.TargetStateRefMapper targetStateRefMapper;
+    @Mock private com.vertex.service.strategy.mapper.TargetRebalanceRefMapper targetRebalanceRefMapper;
+    @Mock private com.vertex.service.strategy.mapper.OrderRefMapper orderRefMapper;
     @InjectMocks private StrategyServiceImpl service;
 
     @BeforeEach

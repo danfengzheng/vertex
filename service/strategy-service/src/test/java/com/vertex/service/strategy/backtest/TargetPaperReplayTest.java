@@ -208,15 +208,18 @@ class TargetPaperReplayTest {
 
             positionManagement = new PositionManagementService(positions, orders, strategies);
             BinanceFuturesClient futures = mock(BinanceFuturesClient.class);
+            TradeFeeService tradeFeeService = new TradeFeeService(strategies, accounts, futures);
             trades = new TradeExecutionService(orders, strategies, accounts, paper, positionManagement,
-                    new TradeFeeService(strategies, accounts, futures),
+                    tradeFeeService,
+                    new OrderSettlementService(orders, positionManagement, tradeFeeService, strategies),
                     new FuturesCloseService(futures, positions, mock(CompositeTradeNotifier.class)),
                     mock(BinanceTradeClient.class), futures, mock(CompositeTradeNotifier.class),
                     new TradingProperties(), store);
             TargetRebalanceTransaction transaction = new TargetRebalanceTransaction(strategies, positions, orders,
                     states, rebalances, positionManagement, paper, accounts);
             ReflectionTestUtils.setField(trades, "targetPositionService",
-                    new TargetPositionService(strategies, positionManagement, transaction, mock(CompositeTradeNotifier.class)));
+                    new TargetPositionService(strategies, positionManagement, transaction, null,
+                            new com.vertex.service.order.config.TradingProperties(), mock(CompositeTradeNotifier.class)));
             checker = new StopLossChecker(positionManagement, trades, strategies, new TradingProperties());
 
             processor = new TargetStrategyProcessor(store, List.of(), stateRefs, mock(StrategyMapper.class),

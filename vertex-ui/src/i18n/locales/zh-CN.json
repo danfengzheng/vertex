@@ -548,7 +548,16 @@
       "adxTrendStrength": "ADX 衡量趋势强度，+DI/-DI 判断方向",
       "superTrendInfo": "SuperTrend 基于 ATR 的自适应趋势跟踪指标",
       "indicatorInterval": "指标周期",
-      "useDefault": "使用策略默认"
+      "useDefault": "使用策略默认",
+      "capitalBase": "资金基数",
+      "capitalBaseTip": "按可用余额或总权益（钱包余额+未实现盈亏）计算仓位，仅实盘+按比例生效",
+      "availableBalance": "可用余额",
+      "totalEquity": "总权益",
+      "targetLiveConfirmTitle": "确认启用实盘慢腿",
+      "targetLiveConfirmContent": "实盘慢腿要求：① 账户为双向持仓模式；② 同账户同交易对的两腿杠杆与保证金模式一致；③ 按总权益 × 仓位比例下单。确认启用？",
+      "targetStatus": "状态",
+      "targetPendingOrder": "有未确认的调仓订单",
+      "targetPendingOrderDesc": "订单 {orderId} 已下到交易所、结果尚未确认，系统会继续核实，期间不会下新单"
     },
     "ai": {
       "title": "AI 分析",
@@ -783,7 +792,6 @@
       "entryPrice": "开仓价",
       "currentPrice": "当前价",
       "unrealizedPnl": "未实现盈亏",
-      "realizedPnl": "已实现盈亏",
       "positionSide": "持仓方向",
       "positionStatus": "持仓状态",
       "long": "做多",

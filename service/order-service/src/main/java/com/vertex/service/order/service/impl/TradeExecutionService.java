@@ -10,6 +10,7 @@ import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.Signal;
 import com.vertex.model.entity.strategy.SignalType;
+import com.vertex.model.entity.strategy.CapitalBase;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.model.entity.trading.*;
@@ -62,6 +63,7 @@ public class TradeExecutionService {
     private final PaperTradingService paperTradingService;
     private final PositionManagementService positionManagementService;
     private final TradeFeeService tradeFeeService;
+    private final OrderSettlementService settlement;
     private final FuturesCloseService futuresCloseService;
     private final BinanceTradeClient binanceTradeClient;
     private final BinanceFuturesClient binanceFuturesClient;
@@ -77,6 +79,9 @@ public class TradeExecutionService {
      */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private TargetPositionService targetPositionService;
+    /** TARGET 实盘调仓（可选，交易模块未启用时为 null） */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private LiveTargetRebalanceService liveTargetRebalanceService;
 
     /**
      * 合约账户参数缓存：key = accountId_symbol_marketType，避免重复调用 Binance 设置杠杆/保证金模式。
@@ -140,6 +145,49 @@ public class TradeExecutionService {
             log.error("[Target] 策略 [{}] 调仓异常，稍后重试", strategy.getName(), e);
         } finally {
             lock.unlock();
+        }
+    }
+
+    /**
+     * 核实一张 TARGET 订单（结果未知）。供 FuturesOrderFillTask / 手动同步调用。
+     * 只拿策略锁；持仓锁在入账时才取，查单期间不挡止损。不受 enabled / auto_trade / 执行开关影响。
+     */
+    public void reconcileTargetOrder(Order order) {
+        if (liveTargetRebalanceService == null || order == null || order.getStrategyId() == null) {
+            return;
+        }
+        ReentrantLock lock = getLockForStrategy(order.getStrategyId());
+        lock.lock();
+        try {
+            liveTargetRebalanceService.reconcile(order, this::positionCloseLock);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** 加仓成交时原持仓已被平掉而多出来的仓位：定时重试全平，直到平完（策略停用也要做） */
+    public void retryTargetExtraCloses() {
+        if (liveTargetRebalanceService == null) {
+            return;
+        }
+        List<Long> strategyIds;
+        try {
+            strategyIds = liveTargetRebalanceService.strategiesWithExtraPosition();
+        } catch (Exception e) {
+            // 不能影响同一轮里旧订单的轮询
+            log.error("[Target] 查询待全平的多出仓位失败", e);
+            return;
+        }
+        for (Long strategyId : strategyIds) {
+            ReentrantLock lock = getLockForStrategy(strategyId);
+            lock.lock();
+            try {
+                liveTargetRebalanceService.closeExtra(strategyId, this::positionCloseLock);
+            } catch (Exception e) {
+                log.error("[Target] 策略 {} 多出仓位全平失败，稍后重试", strategyId, e);
+            } finally {
+                lock.unlock();
+            }
         }
     }
 
@@ -380,7 +428,23 @@ public class TradeExecutionService {
         if (position.getStrategyId() != null) {
             Strategy owner = strategyRefMapper.selectById(position.getStrategyId());
             if (owner != null && StrategyType.isTarget(owner.getStrategyType())) {
+                BigDecimal oldStop = position.getStopLoss();
+                BigDecimal triggerPrice = position.getStopTriggerPrice();
                 refreshTargetPositionInLock(position);
+                // 第 2 期遗留：止损线程用加锁前读到的止损价判断。锁内刷新后若止损价已改变，
+                // 且触发价没有碰到新止损价，就不平仓。SIGNAL / 人工平仓（无 stopTriggerPrice）不受影响。
+                if (triggerPrice != null && oldStop != null
+                        && position.getStopLoss() != null && oldStop.compareTo(position.getStopLoss()) != 0) {
+                    boolean isShort = position.getSide() == PositionSide.SHORT;
+                    boolean stillTriggered = isShort
+                            ? triggerPrice.compareTo(position.getStopLoss()) >= 0
+                            : triggerPrice.compareTo(position.getStopLoss()) <= 0;
+                    if (!stillTriggered) {
+                        log.info("[Close] TARGET position {} stopLoss changed in lock ({} -> {}), trigger {} no longer hits, skip close",
+                                position.getId(), oldStop, position.getStopLoss(), triggerPrice);
+                        return;
+                    }
+                }
             }
         }
         MarketType marketType = position.getMarketType();
@@ -602,6 +666,7 @@ public class TradeExecutionService {
         order.setTradeMode(ExecutionMode.LIVE);
         order.setMarketType(marketType);
         order.setReduceOnly(isFutures);
+        order.setPartialClose(true);
         order.setStatus(OrderStatus.SUBMITTED);
         // 借用 takeProfitStage 字段透传目标 stage 给 fill 回调（在 updatePosition 减仓分支识别）
         order.setTakeProfitStage(targetStage);
@@ -782,11 +847,7 @@ public class TradeExecutionService {
      * 对账确认的平仓单原本以标记价作为成交价，这里会被真实均价替换。
      */
     public void applyLiveFill(Order order) {
-        TradeFeeService.LiveFill fill = tradeFeeService.resolveLiveFuturesFill(order);
-        order.setFee(fill.fee());
-        if (fill.avgPrice() != null) {
-            order.setFilledPrice(fill.avgPrice());
-        }
+        settlement.applyLiveFill(order);
     }
 
     /**
@@ -794,21 +855,7 @@ public class TradeExecutionService {
      * 不抛异常：此时仓位已建立，手续费记账失败不能让订单被标记为失败。
      */
     public void recordLiveOpenFee(Order order) {
-        try {
-            // 先取持仓 ID 再查手续费：即使期间被止损平掉，也能记到这笔持仓上
-            Position position = positionManagementService.findOpenPosition(
-                    order.getStrategyId(), order.getAccountId(), order.getExchange(), order.getSymbol(),
-                    order.getSide() == OrderSide.BUY ? PositionSide.LONG : PositionSide.SHORT);
-            order.setFee(tradeFeeService.resolveLiveFuturesFill(order).fee());
-            orderMapper.updateById(order);
-            if (position == null) {
-                log.warn("[Fee] No open position for order {}, open fee {} not booked", order.getId(), order.getFee());
-                return;
-            }
-            positionManagementService.deductFee(position.getId(), order.getFee());
-        } catch (Exception e) {
-            log.error("[Fee] Failed to book open fee for order {}: {}", order.getId(), e.getMessage(), e);
-        }
+        settlement.recordLiveOpenFee(order);
     }
 
     /**
@@ -1009,7 +1056,12 @@ public class TradeExecutionService {
                 .isNotNull(Order::getClientOrderId)
                 .eq(Order::getDeleted, 0));
         for (Order order : pending) {
-            if (!reconcileCloseOrder(order)) {
+            // TARGET 减仓单连同档数一起入账（不拿策略锁，只靠订单抢占保证一次）
+            boolean resolved = isTargetOrder(order)
+                    ? liveTargetRebalanceService != null
+                            && liveTargetRebalanceService.reconcile(order, this::positionCloseLock)
+                    : reconcileCloseOrder(order);
+            if (!resolved) {
                 log.warn("[Close] Position {} has unresolved close order {}, not placing another",
                         position.getId(), order.getClientOrderId());
                 return false;
@@ -1022,6 +1074,11 @@ public class TradeExecutionService {
         }
         position.setQuantity(fresh.getQuantity());
         return true;
+    }
+
+    private static boolean isTargetOrder(Order order) {
+        return order != null && order.getClientOrderId() != null
+                && order.getClientOrderId().startsWith(LiveTargetRebalanceTransaction.ORDER_ID_PREFIX);
     }
 
     /**
@@ -1074,10 +1131,7 @@ public class TradeExecutionService {
      * 只有返回 true 的线程可以更新持仓，防止定时轮询与手动同步重复入账。
      */
     public boolean claimResult(Order order) {
-        return orderMapper.update(order, new LambdaUpdateWrapper<Order>()
-                .eq(Order::getId, order.getId())
-                .eq(Order::getStatus, OrderStatus.SUBMITTED)
-                .set(order.getErrorMsg() == null, Order::getErrorMsg, null)) == 1;
+        return settlement.claimResult(order);
     }
 
     /** 平仓成交入账。失败时订单退回 SUBMITTED，由对账任务重新入账，避免持仓仍为 OPEN 而再次平仓 */
@@ -1200,8 +1254,23 @@ public class TradeExecutionService {
                 ? strategy.getPositionRatio() : BigDecimal.ONE;
 
         BigDecimal availableCapital;
+        BigDecimal availableBalanceCap = null;
         if (strategy.getExecutionMode() == ExecutionMode.LIVE) {
-            availableCapital = getAvailableCapitalLive(strategy);
+            if (CapitalBase.isEquity(strategy.getCapitalBase())) {
+                // 按总权益：保证金 = min(marginBalance × position_ratio, 可用余额)，查不到就不下单
+                String quoteAsset = extractQuoteAsset(strategy.getSymbol());
+                BigDecimal marginBalance = accountService.getMarginBalance(strategy.getAccountId(), quoteAsset);
+                BigDecimal availableBalance = accountService.getAvailableBalance(strategy.getAccountId(), quoteAsset);
+                if (marginBalance == null || marginBalance.signum() <= 0 || availableBalance == null) {
+                    log.warn("[PositionSizing] EQUITY 查不到保证金余额或可用余额，跳过下单 strategy=[{}]",
+                            strategy.getName());
+                    return null;
+                }
+                availableCapital = marginBalance;
+                availableBalanceCap = availableBalance;
+            } else {
+                availableCapital = getAvailableCapitalLive(strategy);
+            }
         } else {
             availableCapital = getAvailableCapitalPaper(strategy);
         }
@@ -1218,6 +1287,9 @@ public class TradeExecutionService {
         }
 
         BigDecimal tradeAmount = availableCapital.multiply(positionRatio);
+        if (availableBalanceCap != null && tradeAmount.compareTo(availableBalanceCap) > 0) {
+            tradeAmount = availableBalanceCap;
+        }
 
         // ── 个人设置：单笔开仓最大使用资金（U/USDT）截断 ──────────
         // 按策略创建者读取 sys_user_setting.max_trade_capital：

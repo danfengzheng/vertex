@@ -524,6 +524,9 @@ export const StrategyConfig = () => {
   // 自动交易
   const [autoTradeEnabled, setAutoTradeEnabled] = useState(false);
   const [positionSizingMode, setPositionSizingMode] = useState<string>('FIXED');
+  const [targetLiveEnabled, setTargetLiveEnabled] = useState(false);
+  // 跟随表单值：编辑已有实盘策略、重置表单时都要正确
+  const executionMode = Form.useWatch('executionMode', form);
   const [accounts, setAccounts] = useState<ExchangeAccountVO[]>([]);
   const [selectedAccountMarketType, setSelectedAccountMarketType] = useState<MarketType | null>(null);
 
@@ -599,6 +602,9 @@ export const StrategyConfig = () => {
 
   useEffect(() => {
     loadAccounts();
+    strategyApi.targetLiveStatus()
+      .then((res) => setTargetLiveEnabled(!!res.data?.enabled))
+      .catch(() => setTargetLiveEnabled(false));
   }, []);
 
   const handleCreate = () => {
@@ -683,6 +689,7 @@ export const StrategyConfig = () => {
         executionMode: record.executionMode,
         accountId: record.accountId,
         positionSizing: record.positionSizing || 'FIXED',
+        capitalBase: record.capitalBase || 'AVAILABLE',
         tradeQuantity: record.tradeQuantity,
         positionRatio: record.positionRatio,
         initialCapital: record.initialCapital,
@@ -769,9 +776,11 @@ export const StrategyConfig = () => {
       symbol: values.symbol,
       // 固定：周期 4h、模拟盘、自动执行、按资金比例、无指标、无出场指标
       interval: 'H4',
-      executionMode: 'PAPER',
+      executionMode: values.executionMode ?? 'PAPER',
       tradeMode: 'AUTO',
       positionSizing: 'PERCENT',
+      // 实盘按总权益（marginBalance）下单；模拟盘此字段不影响
+      capitalBase: 'EQUITY',
       indicatorConfigs: [],
       exitIndicatorConfigs: [],
       accountId: values.accountId,
@@ -848,10 +857,26 @@ export const StrategyConfig = () => {
       if (record.enabled === 1) {
         await strategyApi.disable(record.id);
         message.success(t('message.strategy.disableSuccess'));
-      } else {
-        await strategyApi.enable(record.id);
-        message.success(t('message.strategy.enableAndSubscribed'));
+        loadData();
+        return;
       }
+      // 启用实盘 TARGET 前弹窗确认（账户双向持仓、两腿杠杆/保证金一致、按总权益下单）
+      if (record.strategyType === 'TARGET' && record.executionMode === 'LIVE') {
+        Modal.confirm({
+          title: t('text.strategy.targetLiveConfirmTitle'),
+          content: t('text.strategy.targetLiveConfirmContent'),
+          okText: t('common.confirm'),
+          cancelText: t('common.cancel'),
+          onOk: async () => {
+            await strategyApi.enable(record.id);
+            message.success(t('message.strategy.enableAndSubscribed'));
+            loadData();
+          },
+        });
+        return;
+      }
+      await strategyApi.enable(record.id);
+      message.success(t('message.strategy.enableAndSubscribed'));
       loadData();
     } catch {
       message.error(t('message.strategy.loadFailed'));
@@ -1167,9 +1192,22 @@ export const StrategyConfig = () => {
                 <Form.Item label={t('text.strategy.interval')}>
                   <Input value="4h" disabled style={{ width: 100 }} />
                 </Form.Item>
-                <Form.Item label={t('text.trading.executionMode')}>
-                  <Input value={t('text.strategy.paperFixed')} disabled style={{ width: 140 }} />
+                <Form.Item
+                  name="executionMode"
+                  label={t('text.trading.executionMode')}
+                  rules={[{ required: true, message: t('placeholder.common.select') }]}
+                  initialValue="PAPER"
+                >
+                  <Select style={{ width: 160 }}>
+                    <Select.Option value="PAPER">{t('text.trading.executionPaper')}</Select.Option>
+                    {targetLiveEnabled && <Select.Option value="LIVE">{t('text.trading.executionLive')}</Select.Option>}
+                  </Select>
                 </Form.Item>
+                {targetLiveEnabled && (
+                  <Form.Item label={t('text.strategy.capitalBase')}>
+                    <Input value={t('text.strategy.totalEquity')} disabled style={{ width: 140 }} />
+                  </Form.Item>
+                )}
               </Space>
               <Space style={{ width: '100%' }} size="large" wrap>
                 <Form.Item
@@ -1886,6 +1924,19 @@ export const StrategyConfig = () => {
                     >
                       <InputNumber min={0.01} max={1} step={0.1} style={{ width: 160 }} addonAfter="x" />
                     </Form.Item>
+                    {executionMode === 'LIVE' && (
+                      <Form.Item
+                        name="capitalBase"
+                        label={t('text.strategy.capitalBase')}
+                        initialValue="AVAILABLE"
+                        tooltip={t('text.strategy.capitalBaseTip')}
+                      >
+                        <Select style={{ width: 160 }}>
+                          <Select.Option value="AVAILABLE">{t('text.strategy.availableBalance')}</Select.Option>
+                          <Select.Option value="EQUITY">{t('text.strategy.totalEquity')}</Select.Option>
+                        </Select>
+                      </Form.Item>
+                    )}
                     <Form.Item
                       name="initialCapital"
                       label={t('text.trading.initialCapital')}

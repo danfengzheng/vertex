@@ -6,6 +6,7 @@ import com.vertex.model.dto.strategy.StrategyCreateDTO;
 import com.vertex.model.dto.strategy.StrategyQueryDTO;
 import com.vertex.model.dto.strategy.StrategyUpdateDTO;
 import com.vertex.model.vo.strategy.StrategyVO;
+import com.vertex.service.strategy.config.TargetLiveProperties;
 import com.vertex.web.response.Result;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -25,6 +26,14 @@ import com.vertex.common.core.annotation.RequiresPermission;
 public class StrategyController {
 
     private final IStrategyService strategyService;
+    private final TargetLiveProperties targetLiveProperties;
+
+    @RequiresPermission("strategy:config")
+    @GetMapping("/target-live-status")
+    @Operation(summary = "TARGET 实盘开关状态", description = "返回当前是否允许 TARGET 策略走合约实盘")
+    public Result<java.util.Map<String, Boolean>> targetLiveStatus() {
+        return Result.success(java.util.Map.of("enabled", targetLiveProperties.isTargetLiveEnabled()));
+    }
 
     @RequiresPermission("strategy:config")
     @PostMapping
