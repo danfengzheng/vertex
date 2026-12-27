@@ -13,6 +13,7 @@ import com.vertex.service.order.client.BinanceFuturesClient;
 import com.vertex.service.order.mapper.OrderMapper;
 import com.vertex.service.order.mapper.StrategyRefMapper;
 import com.vertex.service.order.service.impl.ExchangeAccountServiceImpl;
+import com.vertex.service.order.service.impl.OrderSettlementService;
 import com.vertex.service.order.service.impl.PositionManagementService;
 import com.vertex.service.order.service.impl.TradeExecutionService;
 import lombok.RequiredArgsConstructor;
@@ -23,6 +24,8 @@ import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 
 /**
@@ -51,6 +54,7 @@ public class FuturesOrderFillTask {
     private final ExchangeAccountServiceImpl accountService;
     private final StrategyRefMapper strategyRefMapper;
     private final TradeExecutionService tradeExecutionService;
+    private final OrderSettlementService settlement;
 
     /**
      * 手动同步指定订单的 Binance 成交状态，并补录持仓。
@@ -67,7 +71,8 @@ public class FuturesOrderFillTask {
         if (order.getStatus() != OrderStatus.SUBMITTED) {
             throw new IllegalArgumentException("订单状态为 " + order.getStatus() + "，仅 SUBMITTED 状态可同步");
         }
-        if (order.getExchangeOrderId() == null && !isTrackedClose(order) && !isTargetOrder(order)) {
+        if (order.getExchangeOrderId() == null && !isTrackedClose(order) && !isTargetOrder(order)
+                && !isTrackedOpen(order)) {
             throw new IllegalArgumentException("订单尚未提交到交易所，无 exchangeOrderId");
         }
         if (order.getMarketType() == null || !order.getMarketType().isFutures()) {
@@ -80,6 +85,8 @@ public class FuturesOrderFillTask {
     @Scheduled(fixedDelay = 15000)
     public void pollSubmittedFuturesOrders() {
         tradeExecutionService.retryTargetExtraCloses();
+        retryPendingFees();
+        tradeExecutionService.retryExtraOpenCloses();
         // 查询所有 SUBMITTED 状态的合约实盘订单（有 exchangeOrderId 说明已提交到 Binance）
         List<Order> orders = orderMapper.selectList(new LambdaQueryWrapper<Order>()
                 .eq(Order::getStatus, OrderStatus.SUBMITTED)
@@ -89,7 +96,9 @@ public class FuturesOrderFillTask {
                         // 平仓单可能在拿到交易所订单号之前就超时，凭自定义订单号核实
                         .or(c -> c.eq(Order::isReduceOnly, true).isNotNull(Order::getClientOrderId))
                         // TARGET 加仓超时时同样没有交易所订单号
-                        .or().likeRight(Order::getClientOrderId, "vxt"))
+                        .or().likeRight(Order::getClientOrderId, "vxt")
+                        // SIGNAL / 人工开仓超时时同样没有交易所订单号
+                        .or().likeRight(Order::getClientOrderId, "vxo"))
                 .eq(Order::getDeleted, 0));
 
         if (orders.isEmpty()) {
@@ -105,6 +114,25 @@ public class FuturesOrderFillTask {
                 log.error("[FillPoller] Error polling order {}: {}", order.getId(), e.getMessage(), e);
             }
         }
+    }
+
+    /** 已入账但进程退出前没记完手续费的订单 */
+    private void retryPendingFees() {
+        try {
+            List<Order> orders = orderMapper.selectList(new LambdaQueryWrapper<Order>()
+                    .eq(Order::getFeePending, true)
+                    // 刚结算的订单由结算线程自己查手续费
+                    .lt(Order::getCreateTime, LocalDateTime.now(ZoneOffset.UTC).minusMinutes(1))
+                    .eq(Order::getDeleted, 0));
+            orders.forEach(tradeExecutionService::bookPendingFee);
+        } catch (Exception e) {
+            log.error("[FillPoller] Retrying pending fees failed: {}", e.getMessage(), e);
+        }
+    }
+
+    private static boolean isTrackedOpen(Order order) {
+        return !order.isReduceOnly() && order.getClientOrderId() != null
+                && order.getClientOrderId().startsWith("vxo");
     }
 
     private static boolean isTrackedClose(Order order) {
@@ -123,6 +151,10 @@ public class FuturesOrderFillTask {
         }
         if (isTrackedClose(order)) {
             tradeExecutionService.reconcileCloseOrder(order);
+            return;
+        }
+        if (isTrackedOpen(order)) {
+            tradeExecutionService.reconcileOpenOrder(order);
             return;
         }
         String[] credentials = accountService.getDecryptedCredentials(order.getAccountId());
@@ -206,14 +238,17 @@ public class FuturesOrderFillTask {
             }
         }
 
-        // 更新订单记录；抢占失败说明已被手动同步或其他线程入账
-        if (!tradeExecutionService.claimResult(order)) {
+        // 订单终态与持仓同一事务；抢占失败说明已被手动同步或其他线程入账
+        if (!settlement.settle(order, () -> {
+            positionManagementService.updatePosition(order);
+            return null;
+        })) {
             log.info("[FillPoller] Order {} already settled, skip", order.getId());
             return;
         }
-
-        // 创建/更新持仓
-        positionManagementService.updatePosition(order);
+        // 这条路径的手续费按原有方式记（平仓已含在入账里，开仓见下）
+        order.setFeePending(false);
+        orderMapper.updateById(order);
 
         // 开仓后设置止损止盈（与 doExecute 正常流程保持一致）
         if (!reduceOnly && strategy != null) {

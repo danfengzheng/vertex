@@ -16,6 +16,7 @@ import com.vertex.service.order.mapper.StrategyRefMapper;
 import com.vertex.service.order.notify.CompositeTradeNotifier;
 import com.vertex.service.order.notify.TradeNotifier;
 import com.vertex.service.order.service.impl.FuturesCloseService;
+import com.vertex.service.order.task.StopLossTakeProfitTask;
 import com.vertex.service.order.task.SymbolSyncTask;
 import com.vertex.service.quote.store.KLineStore;
 import okhttp3.OkHttpClient;
@@ -64,6 +65,7 @@ public final class LiveHarness implements AutoCloseable {
     /** 通知渠道收到的内容："FILLED:订单号" 或 "阶段:说明" */
     public final List<String> notifications = new CopyOnWriteArrayList<>();
     public volatile BigDecimal maxTradeCapital;
+    private boolean slippage;
     public final DataSource dataSource;
     public final JdbcTemplate jdbc;
     private final boolean targetLive;
@@ -125,6 +127,15 @@ public final class LiveHarness implements AutoCloseable {
     }
 
     private ConfigurableApplicationContext start() {
+        ConfigurableApplicationContext started = run();
+        // 止损止盈由测试显式触发：停掉后台线程（会等启动时那一轮跑完），避免与断言并发
+        started.getBean(StopLossTakeProfitTask.class).stop();
+        if (slippage) started.getBean(com.vertex.service.order.config.TradingProperties.class)
+                .getSlippage().setEnabled(true);
+        return started;
+    }
+
+    private ConfigurableApplicationContext run() {
         return new SpringApplicationBuilder(App.class)
                 .web(WebApplicationType.NONE)
                 .bannerMode(org.springframework.boot.Banner.Mode.OFF)
@@ -182,6 +193,12 @@ public final class LiveHarness implements AutoCloseable {
         });
     }
 
+    /** 打开滑点保护：带信号价的开仓单转成限价单；重启后保持 */
+    public void enableSlippage() {
+        slippage = true;
+        bean(com.vertex.service.order.config.TradingProperties.class).getSlippage().setEnabled(true);
+    }
+
     public <T> T bean(Class<T> type) {
         return context.getBean(type);
     }
@@ -190,8 +207,22 @@ public final class LiveHarness implements AutoCloseable {
         return context;
     }
 
-    public void restart() {
+    /** MyBatis-Plus 按配置对象把 GlobalConfig 存在静态表里，不删掉的话反复建上下文会撑满堆 */
+    private void closeContext() {
+        Object configuration = context.getBean(org.apache.ibatis.session.SqlSessionFactory.class).getConfiguration();
         context.close();
+        try {
+            java.lang.reflect.Field field = com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils.class
+                    .getDeclaredField("GLOBAL_CONFIG");
+            field.setAccessible(true);
+            ((java.util.Map<?, ?>) field.get(null)).remove(Integer.toHexString(configuration.hashCode()));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public void restart() {
+        closeContext();
         crash.arm(-1, false);
         fake.beforeHandle = c -> {};
         fake.afterHandle = c -> {};
@@ -200,7 +231,7 @@ public final class LiveHarness implements AutoCloseable {
 
     @Override
     public void close() {
-        context.close();
+        closeContext();
         jdbc.execute("SHUTDOWN");
     }
 
@@ -240,7 +271,8 @@ public final class LiveHarness implements AutoCloseable {
 
     /** 把所有订单的创建时间往前拨，越过“10 秒内查不到不算不存在” */
     public void ageOrders() {
-        jdbc.update("UPDATE trd_order SET create_time = DATEADD('MINUTE', -5, create_time)");
+        jdbc.update("UPDATE trd_order SET create_time = DATEADD('MINUTE', -5, create_time),"
+                + " update_time = DATEADD('MINUTE', -5, update_time)");
     }
 
     public void clearBackoff() {

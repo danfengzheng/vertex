@@ -13,6 +13,7 @@ import com.vertex.service.order.mapper.OrderMapper;
 import com.vertex.service.order.mapper.PositionMapper;
 import com.vertex.service.order.mapper.StrategyRefMapper;
 import com.vertex.service.order.notify.CompositeTradeNotifier;
+import com.vertex.service.order.support.InMemoryDb;
 import com.vertex.service.quote.store.KLineStore;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
@@ -80,7 +81,11 @@ class TradeFeeTest {
         position.setStatus(PositionStatus.OPEN);
         when(positionMapper.selectById(1L)).thenReturn(position);
         when(positionMapper.selectOne(any())).thenReturn(position);
-        when(positionMapper.update(isNull(), any())).thenReturn(1);
+        // 手续费是数据库列级自增，让替身真的执行它
+        when(positionMapper.update(isNull(), any())).thenAnswer(i ->
+                InMemoryDb.applySet(Position.class, position, i.getArgument(1)));
+        // 订单终态靠条件更新抢占
+        when(orderMapper.update(any(), any())).thenReturn(1);
         doReturn(new BigDecimal("1400")).when(paper).getCurrentPrice(any(), any());
     }
 

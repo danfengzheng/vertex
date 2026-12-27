@@ -86,6 +86,23 @@ public class BinanceFuturesClient {
                                  String side, String type, BigDecimal quantity,
                                  BigDecimal price, boolean reduceOnly, MarketType marketType,
                                  String clientOrderId) {
+        Request request;
+        try {
+            request = buildOrderRequest(apiKey, apiSecret, symbol, side, type, quantity, price,
+                    reduceOnly, marketType, clientOrderId);
+        } catch (OrderNotSentException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new OrderNotSentException(e.getMessage());
+        }
+        return placeOrderExecute(request);
+    }
+
+    /** 下单请求的组装（步长对齐、持仓模式、签名）。这里的任何失败都说明订单没有发出 */
+    private Request buildOrderRequest(String apiKey, String apiSecret, String symbol,
+                                      String side, String type, BigDecimal quantity,
+                                      BigDecimal price, boolean reduceOnly, MarketType marketType,
+                                      String clientOrderId) {
         String base = baseUrl(marketType);
         String binanceSymbol = toBinanceSymbol(symbol);
         String cacheKey = marketType.name() + ":" + binanceSymbol;
@@ -159,13 +176,11 @@ public class BinanceFuturesClient {
         String endpoint = marketType == MarketType.USDM ? "/fapi/v1/order" : "/dapi/v1/order";
         RequestBody body = RequestBody.create(params.toString(),
                 MediaType.parse("application/x-www-form-urlencoded"));
-        Request request = new Request.Builder()
+        return new Request.Builder()
                 .url(base + endpoint)
                 .post(body)
                 .addHeader("X-MBX-APIKEY", apiKey)
                 .build();
-
-        return placeOrderExecute(request);
     }
 
     /**
@@ -221,6 +236,25 @@ public class BinanceFuturesClient {
                 .addHeader("X-MBX-APIKEY", apiKey)
                 .build();
 
+        return executeRequest(request, "cancelOrder");
+    }
+
+    /** 按自定义订单号撤销这一张订单 */
+    public JSONObject cancelOrderByClientId(String apiKey, String apiSecret, String symbol,
+                                            String clientOrderId, MarketType marketType) {
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&origClientOrderId=").append(clientOrderId);
+        params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
+        params.append("&timestamp=").append(System.currentTimeMillis());
+        params.append("&signature=").append(sign(params.toString(), apiSecret));
+
+        Request request = new Request.Builder()
+                .url(baseUrl(marketType) + (marketType == MarketType.USDM ? "/fapi/v1/order" : "/dapi/v1/order")
+                        + "?" + params)
+                .delete()
+                .addHeader("X-MBX-APIKEY", apiKey)
+                .build();
         return executeRequest(request, "cancelOrder");
     }
 

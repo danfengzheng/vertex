@@ -40,7 +40,7 @@ public class FuturesCloseService {
     private static final long NOT_FOUND_AFTER_MS = 5500;
     /** 币安错误码中不能说明订单被拒绝的部分（超时、断连、未知状态、过载） */
     private static final Set<String> AMBIGUOUS_CODES = Set.of("-1000", "-1001", "-1006", "-1007", "-1008");
-    private static final Set<String> TERMINAL =
+    static final Set<String> TERMINAL =
             Set.of("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED");
 
     private final BinanceFuturesClient client;

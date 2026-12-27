@@ -73,6 +73,7 @@ public class LiveTargetRebalanceService {
     private final PaperTradingService paperTradingService;
     private final CompositeTradeNotifier notifier;
     private final OrderSettlementService settlement;
+    private final TradeFeeService tradeFeeService;
     private final ExchangeSymbolCache exchangeSymbolCache;
     private final LiveTargetAlerts alerts;
 
@@ -408,7 +409,7 @@ public class LiveTargetRebalanceService {
         }
         boolean increase = !order.isReduceOnly();
         if (result.filled()) {
-            bookFee(order, result.prePositionId());
+            bookFee(order);
             try {
                 notifier.notifyOrderFilled(order);
             } catch (Exception e) {
@@ -431,20 +432,14 @@ public class LiveTargetRebalanceService {
         }
     }
 
-    /** 手续费在事务之后查询；失败不影响已入账的结果 */
-    private void bookFee(Order order, Long positionId) {
+    /**
+     * 手续费在事务之后查询；失败或中途退出时订单仍是 fee_pending，由轮询任务补记，只记一次。
+     */
+    private void bookFee(Order order) {
         try {
-            if (!order.isReduceOnly()) {
-                settlement.recordLiveOpenFee(order);
-                return;
-            }
-            settlement.applyLiveFill(order);
-            orderMapper.updateById(order);
-            if (positionId != null) {
-                positionManagementService.deductFee(positionId, order.getFee());
-            }
+            settlement.applyFee(order, tradeFeeService.resolveLiveFuturesFill(order));
         } catch (Exception e) {
-            log.warn("[Target] 订单 {} 手续费入账失败: {}", order.getId(), e.getMessage());
+            log.warn("[Target] 订单 {} 手续费入账失败，稍后补记: {}", order.getId(), e.getMessage());
         }
     }
 

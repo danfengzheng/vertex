@@ -145,6 +145,9 @@ public class TelegramTradeNotifier implements TradeNotifier {
             case "RECONCILED" -> "平仓已完成（对账确认）";
             case "FINAL_GIVEUP" -> "平仓最终失败 - 需人工介入";
             case "TARGET_ALERT" -> "慢腿实盘告警";
+            case "OPEN_UNCONFIRMED" -> "开仓结果待确认";
+            case "OPEN_BLOCKED" -> "反向开仓已放弃";
+            case "EXTRA_OPEN" -> "平仓后挂单又成交";
             default -> "平仓告警";
         };
     }
