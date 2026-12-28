@@ -80,8 +80,8 @@ class V48ScriptTest {
     @Test
     void headerDocumentsExecutionOrderLedgersAndRepeatability() {
         assertTrue(source.contains("V47"), "开头应说明先执行 V47");
-        assertTrue(source.contains("重启后端"), "开头应说明执行后需要重启后端");
-        assertTrue(source.contains("停用再启用"), "开头应说明也可以在页面停用再启用");
+        assertTrue(source.contains("默认停用"), "开头应说明两条策略默认停用");
+        assertTrue(source.contains("在页面手动启用"), "开头应说明在页面启用");
         assertTrue(source.contains("独立的资金账本"), "应说明两条策略各自有资金账本");
         assertTrue(source.contains("近似比较"), "应说明只能与合并回测近似比较");
         assertEquals(2, occurrences(source.toUpperCase(), "NOT EXISTS"), "两条 INSERT 都应带 NOT EXISTS，可重复执行");
@@ -110,7 +110,7 @@ class V48ScriptTest {
         assertDecimal("2", fast.get("take_profit_pct"));
         assertDecimal("0.0005", fast.get("fee_rate"));
         assertEquals(2, ((Number) fast.get("leverage")).intValue());
-        assertEquals(1, ((Number) fast.get("enabled")).intValue());
+        assertEquals(0, ((Number) fast.get("enabled")).intValue(), "默认停用");
         assertEquals(1, ((Number) fast.get("auto_trade")).intValue());
         assertEquals(1, ((Number) fast.get("pause_on_stop_loss")).intValue(), "快腿止损后停 24 小时");
         assertEquals("live.account_id", fast.get("account_id"), "账户取自 id=1 的策略");
@@ -162,7 +162,7 @@ class V48ScriptTest {
         assertNull(slow.get("take_profit_pct"), "慢腿无止盈");
         assertDecimal("0.0005", slow.get("fee_rate"));
         assertEquals(2, ((Number) slow.get("leverage")).intValue());
-        assertEquals(1, ((Number) slow.get("enabled")).intValue());
+        assertEquals(0, ((Number) slow.get("enabled")).intValue(), "默认停用");
         assertEquals(1, ((Number) slow.get("auto_trade")).intValue());
         assertEquals(0, ((Number) slow.get("pause_on_stop_loss")).intValue(), "慢腿不止损后停");
         assertEquals(0, ((Number) slow.get("ema_trailing_enabled")).intValue(),

@@ -6,13 +6,11 @@
 --      Strategy 实体查询会带上这一列，不先执行会导致所有策略查询失败）
 --   2. 启动新版后端
 --   3. 再执行本脚本
---   4. 最后重启后端，或在页面把两条策略各停用再启用
---   为什么需要第 4 步：直接 INSERT 不会触发后端做行情订阅和 K 线预热。订阅与预热只在
---   两处执行：页面启用策略时（StrategyServiceImpl.enable → autoSubscribe + warmup），
---   或后端启动完成时（StrategyStartupRecovery 在 ApplicationReadyEvent 订阅、预热并补跑
---   TARGET 策略）。不重启也不停用再启用，两条策略虽然 enabled=1，但收不到行情、K 线
---   数据不够，不会按预期交易。慢腿还需要至少 1000 根已收盘 4h K 线才能计算档位，
---   预热会自动通过 REST 回填；数据不足/缺口时只告警、不调仓。
+--   4. 两条策略默认停用（enabled=0），需要时在页面手动启用，不用重启后端
+--   页面启用时后端会自动订阅行情并预热 K 线（StrategyServiceImpl.enable → autoSubscribe
+--   + warmup）。不要直接用 UPDATE 改 enabled=1：那样要重启后端才会订阅和预热。
+--   慢腿需要至少 1000 根已收盘 4h K 线才能计算档位，预热会自动通过 REST 回填；
+--   数据不足/缺口时只告警、不调仓。
 --
 -- 【两条策略】
 --   快腿 ETH-SWAP-V015-2-FAST（id 2100000000000000151）：SIGNAL，M5，PAPER
@@ -22,7 +20,7 @@
 --     4h 通道 30/60/120/240，indicator_configs='[]'，止损 8%、无止盈、不止损后停。
 --     其他全部参数能通过后端 TARGET 校验（止盈/ATR/移动止损/出场指标/最大持仓根数等均为空或 0）。
 --   两条都是 AUTO、PERCENT、仓位比例 0.26、杠杆 2、手续费率 0.0005、初始资金 10000、
---   enabled=1、auto_trade=1；账户和创建人沿用 id=1（ETH-SWAP-3）的账户与创建人。
+--   enabled=0（默认停用）、auto_trade=1（启用后自动模拟成交）；账户和创建人沿用 id=1（ETH-SWAP-3）的账户与创建人。
 --
 -- 【资金账本】
 --   两条策略在模拟盘里各自有独立的资金账本（各自 initial_capital=10000，各自记录已实现/
@@ -67,7 +65,7 @@ SELECT
     'binance', 'ETHUSDT', 'M5', 'SIGNAL',
     '[{"indicatorType":"RSI","interval":"M15","hardFilter":true,"params":{"period":14},"filterConditions":[{"applyTo":"BUY","field":"rsi14","op":"LT","threshold":75.0}]},{"indicatorType":"SUPERTREND","interval":"H1","hardFilter":true,"params":{"period":10,"multiplier":2},"filterConditions":[{"applyTo":"BUY","field":"trend","op":"GT","threshold":0.0},{"applyTo":"SELL","field":"trend","op":"LT","threshold":0.0}]},{"indicatorType":"VOL_CONFIRM","interval":"H1","weight":30,"penaltyWeight":0,"params":{"period":20,"volMultiplier":2.4},"buyConditions":[],"sellConditions":[]},{"indicatorType":"VOL_CONFIRM","interval":"M5","weight":40,"penaltyWeight":0,"params":{"period":20,"volMultiplier":1.5},"buyConditions":[],"sellConditions":[]},{"indicatorType":"ATR","interval":"M15","weight":30,"penaltyWeight":0,"params":{"period":20},"buyConditions":[],"sellConditions":[]},{"indicatorType":"ADX","interval":"M30","hardFilter":true,"params":{"period":14,"trendThreshold":25},"filterConditions":[]}]',
     '[]',               -- 无出场指标（不使用 V46 的放量反向平仓）
-    1,                  -- enabled
+    0,                  -- enabled：默认停用，在页面手动启用
     1,                  -- auto_trade
     60,
     'AUTO', 'PAPER',
@@ -116,7 +114,7 @@ SELECT
     'binance', 'ETHUSDT', 'H4', 'TARGET',
     '[]',               -- TARGET 策略不使用指标，固定空数组
     '[]',               -- 无出场指标
-    1,                  -- enabled
+    0,                  -- enabled：默认停用，在页面手动启用
     1,                  -- auto_trade
     60,                 -- TARGET 不使用最低信号强度
     'AUTO', 'PAPER',
@@ -142,9 +140,9 @@ WHERE live.id = 1
   AND NOT EXISTS (SELECT 1 FROM (SELECT id FROM stg_strategy) x WHERE x.id = @slow_id);
 
 -- 执行后检查：应返回两行（两个 JSON_VALID 都为 1）
---   fast: strategy_type=SIGNAL, interval=M5, execution_mode=PAPER, enabled=1, auto_trade=1,
+--   fast: strategy_type=SIGNAL, interval=M5, execution_mode=PAPER, enabled=0, auto_trade=1,
 --         entry_ok=1, exit_ok=1（'[]'），stop_loss_pct=4.00, take_profit_pct=2.00, pause_on_stop_loss=1
---   slow: strategy_type=TARGET, interval=H4, execution_mode=PAPER, enabled=1, auto_trade=1,
+--   slow: strategy_type=TARGET, interval=H4, execution_mode=PAPER, enabled=0, auto_trade=1,
 --         entry_ok=1（'[]'）, exit_ok=1（'[]'），stop_loss_pct=8.00, take_profit_pct 为空，
 --         pause_on_stop_loss=0, ema_trailing_enabled=0
 SELECT id, name, strategy_type, `interval`, execution_mode, enabled, auto_trade,
@@ -157,5 +155,5 @@ FROM stg_strategy
 WHERE id IN (@fast_id, @slow_id)
 ORDER BY id;
 
--- 停用（保留记录，不会删除已产生的持仓/订单/调仓记录）：
+-- 启用后如需停用，优先在页面操作；也可执行（保留记录，不会删除已产生的持仓/订单/调仓记录）：
 -- UPDATE stg_strategy SET enabled = 0 WHERE id IN (2100000000000000151, 2100000000000000152);
