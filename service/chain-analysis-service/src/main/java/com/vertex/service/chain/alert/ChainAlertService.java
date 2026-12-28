@@ -1,5 +1,6 @@
 package com.vertex.service.chain.alert;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.vertex.model.entity.chain.AlertRule;
 import com.vertex.model.entity.chain.ChainToken;
@@ -25,6 +26,7 @@ import java.util.List;
  * </ol>
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Service
 @RequiredArgsConstructor
 public class ChainAlertService {

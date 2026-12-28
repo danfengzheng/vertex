@@ -1,5 +1,6 @@
 package com.vertex.service.chain.service.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.vertex.api.chain.IAlertRuleService;
@@ -22,6 +23,7 @@ import java.util.stream.Collectors;
  * 链上告警规则服务实现
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Service
 @RequiredArgsConstructor
 public class AlertRuleServiceImpl implements IAlertRuleService {

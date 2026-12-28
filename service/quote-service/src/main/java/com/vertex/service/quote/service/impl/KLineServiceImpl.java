@@ -110,7 +110,7 @@ public class KLineServiceImpl implements IKLineService {
         }
         List<KLine> saved = klineStore.saveBatchFillingGapsOnly(klines);
         if (!saved.isEmpty()) {
-            notifier.notifyKLineBatch(saved);
+            // 只落库不通知：这里写入的是历史 K 线，发事件会让信号策略按旧 K 线评估、下单
             log.debug("Saved gaps only, inserted: {}, skipped: {}", saved.size(), klines.size() - saved.size());
         }
         return saved.size();

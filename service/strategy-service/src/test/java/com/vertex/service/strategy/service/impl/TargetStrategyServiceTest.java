@@ -368,7 +368,7 @@ class TargetStrategyServiceTest {
         service.enable(7L);
         assertEquals(1, target.getEnabled());
         service.setAutoTrade(7L, 1);
-        verify(warmup).warmup(target);
+        verify(warmup).warmup(org.mockito.ArgumentMatchers.eq(target), org.mockito.ArgumentMatchers.any());
     }
 
     // ─── 查询、复制 ───────────────────────────────────────────────

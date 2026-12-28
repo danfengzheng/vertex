@@ -42,27 +42,44 @@ public class BinanceRestClient implements KLineRestClient {
     public List<KLine> fetchKLines(String symbol, KLineInterval interval,
                                    Long startTime, Long endTime, int limit) {
         try {
-            String url = buildUrl(symbol, interval, startTime, endTime, limit);
-            Request request = new Request.Builder().url(url).get().build();
-
-            try (Response response = httpClient.newCall(request).execute()) {
-                if (!response.isSuccessful()) {
-                    log.error("[Binance REST] Request failed, code: {}, url: {}", response.code(), url);
-                    return Collections.emptyList();
-                }
-
-                ResponseBody body = response.body();
-                if (body == null) {
-                    return Collections.emptyList();
-                }
-
-                String rawData = body.string();
-                // 统一交易对格式
-                return klineConverter.convertBatch(symbol, interval, rawData);
-            }
+            return fetchKLinesOrThrow(symbol, interval, startTime, endTime, limit);
         } catch (Exception e) {
-            log.error("[Binance REST] Failed to fetch KLines for {}:{}", symbol, interval.getCode(), e);
+            log.error("[Binance REST] Failed to fetch KLines for {}:{}: {}",
+                    symbol, interval.getCode(), e.getMessage());
             return Collections.emptyList();
+        }
+    }
+
+    @Override
+    public List<KLine> fetchKLinesOrThrow(String symbol, KLineInterval interval,
+                                          Long startTime, Long endTime, int limit) {
+        String url = buildUrl(symbol, interval, startTime, endTime, limit);
+        Request request = new Request.Builder().url(url).get().build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            if (!response.isSuccessful()) {
+                // 429 限频 / 418 封禁：按 Retry-After（秒）暂停
+                long retryAfterMs = response.code() == 429 || response.code() == 418
+                        ? parseRetryAfterMs(response.header("Retry-After")) : 0;
+                throw new KLineFetchException("HTTP " + response.code() + " " + url, retryAfterMs);
+            }
+            ResponseBody body = response.body();
+            if (body == null) {
+                throw new KLineFetchException("empty response " + url, 0);
+            }
+            // 统一交易对格式
+            return klineConverter.convertBatch(symbol, interval, body.string());
+        } catch (KLineFetchException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new KLineFetchException(e.getClass().getSimpleName() + ": " + e.getMessage(), 0, e);
+        }
+    }
+
+    private static long parseRetryAfterMs(String header) {
+        try {
+            return Math.max(1, Long.parseLong(header.trim())) * 1000;
+        } catch (Exception e) {
+            return 60_000L;
         }
     }
 

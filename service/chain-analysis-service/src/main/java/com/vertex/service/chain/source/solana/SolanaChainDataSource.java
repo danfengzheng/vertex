@@ -1,5 +1,6 @@
 package com.vertex.service.chain.source.solana;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.alibaba.fastjson2.JSONObject;
 import com.vertex.service.chain.config.ChainAnalysisProperties;
 import com.vertex.service.chain.source.ChainDataSource;
@@ -33,6 +34,7 @@ import java.util.List;
  * </ul>
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Component
 @ConditionalOnProperty(prefix = "vertex.chain.solana", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class SolanaChainDataSource implements ChainDataSource {

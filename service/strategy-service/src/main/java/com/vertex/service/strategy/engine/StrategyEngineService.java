@@ -11,6 +11,7 @@ import com.vertex.model.entity.strategy.Signal;
 import com.vertex.model.entity.strategy.SignalType;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.strategy.StrategyType;
+import com.vertex.service.quote.service.QuoteBackfillService;
 import com.vertex.service.quote.store.KLineStore;
 import com.vertex.service.strategy.config.StrategyProperties;
 import com.vertex.model.entity.strategy.IndicatorType;
@@ -32,6 +33,7 @@ import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
 /**
  * 策略引擎服务（编排器）
@@ -43,6 +45,9 @@ import java.util.concurrent.locks.ReentrantLock;
 @Service
 @RequiredArgsConstructor
 public class StrategyEngineService {
+
+    @Autowired(required = false)
+    private QuoteBackfillService backfillService;
 
     private final StrategyMapper strategyMapper;
     private final SignalMapper signalMapper;
@@ -87,6 +92,17 @@ public class StrategyEngineService {
      * 采用 tryLock（非阻塞）：若另一线程正在执行，当前线程直接跳过本次评估。
      */
     private final ConcurrentHashMap<Long, ReentrantLock> strategyRunLocks = new ConcurrentHashMap<>();
+
+    /** 因补数未完成而跳过的评估：strategyId → 触发它的 K 线 openTime */
+    private final ConcurrentHashMap<Long, Long> deferred = new ConcurrentHashMap<>();
+
+    /** 每个策略最后评估过的 K 线，同一根不评估第二次 */
+    private final ConcurrentHashMap<Long, Evaluated> lastEvaluated = new ConcurrentHashMap<>();
+
+    private record Evaluated(KLineInterval interval, long openTime) {}
+
+    /** 仅测试替换 */
+    private LongSupplier clock = System::currentTimeMillis;
 
     /**
      * 处理K线更新事件
@@ -162,6 +178,75 @@ public class StrategyEngineService {
     }
 
     /**
+     * 补数结束后，对因补数跳过评估的策略，用最新一根刚收盘的主周期 K 线补评估一次。
+     * 策略按最新状态读取；收盘超过一个周期的旧 K 线不再评估。
+     */
+    public void evaluateDeferred() {
+        for (Map.Entry<Long, Long> entry : List.copyOf(deferred.entrySet())) {
+            Long strategyId = entry.getKey();
+            try {
+                Strategy strategy = strategyMapper.selectById(strategyId);
+                if (strategy == null || !Integer.valueOf(1).equals(strategy.getEnabled())
+                        || Integer.valueOf(1).equals(strategy.getDeleted())
+                        || StrategyType.isTarget(strategy.getStrategyType())) {
+                    deferred.remove(strategyId);
+                    continue;
+                }
+                if (findCatchingUp(strategy, parseConfigs(strategy)) != null) {
+                    continue; // 还有周期没补完，等它结束
+                }
+                if (!deferred.remove(strategyId, entry.getValue())) {
+                    continue; // 别的线程已经接手
+                }
+                Long barTime = justClosedBar(strategy);
+                if (barTime == null) {
+                    log.info("Strategy [{}] deferred evaluation dropped: no K-line closed within the last {}",
+                            strategy.getName(), strategy.getInterval().getCode());
+                    continue;
+                }
+                log.info("Strategy [{}] evaluating bar {} after K-line backfill", strategy.getName(), barTime);
+                ReentrantLock runLock = strategyRunLocks.computeIfAbsent(strategyId, id -> new ReentrantLock(true));
+                runLock.lock();
+                try {
+                    runStrategyInternal(strategy, barTime);
+                } finally {
+                    runLock.unlock();
+                }
+            } catch (Exception e) {
+                log.error("Deferred evaluation of strategy {} failed: {}", strategyId, e.getMessage(), e);
+            }
+        }
+    }
+
+    /** 主周期最新一根已收盘、且收盘不超过一个周期的 K 线；没有则返回 null */
+    private Long justClosedBar(Strategy strategy) {
+        long step = strategy.getInterval().getMillis();
+        long now = clock.getAsLong();
+        return klineStore.query(strategy.getExchange(), strategy.getSymbol(), strategy.getInterval(),
+                        null, null, 3, false).stream()
+                .filter(k -> !Boolean.FALSE.equals(k.getClosed()))
+                .map(KLine::getOpenTime)
+                .filter(open -> open + step <= now && now - (open + step) < step)
+                .max(Long::compare)
+                .orElse(null);
+    }
+
+    private KLineInterval findCatchingUp(Strategy strategy, List<StrategyIndicatorConfig> configs) {
+        if (backfillService == null) {
+            return null;
+        }
+        Set<KLineInterval> intervals = new HashSet<>(collectAllIntervals(strategy, configs));
+        intervals.addAll(collectAllIntervals(strategy, parseExitConfigs(strategy)));
+        if (strategy.getAtrInterval() != null) {
+            intervals.add(strategy.getAtrInterval());
+        }
+        return intervals.stream()
+                .filter(iv -> backfillService.isCatchingUp(strategy.getExchange(), strategy.getSymbol(), iv))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /**
      * 执行单个策略（支持多周期K线）
      *
      * @param triggeringKlineTime 触发本次评估的K线 openTime（毫秒）；
@@ -200,6 +285,30 @@ public class StrategyEngineService {
             return;
         }
 
+        boolean closedBarTrigger = triggeringKlineTime != null && properties.getEngine().isOnlyClosedKlines();
+        if (closedBarTrigger) {
+            Evaluated last = lastEvaluated.get(strategy.getId());
+            if (last != null && last.interval() == strategy.getInterval() && triggeringKlineTime <= last.openTime()) {
+                log.debug("Strategy [{}] already evaluated bar {}", strategy.getName(), triggeringKlineTime);
+                return;
+            }
+        }
+
+        // 补数未完成时本地数据可能有洞，指标会算错：记下来，补完后由 evaluateDeferred 补评估
+        KLineInterval incomplete = findCatchingUp(strategy, configs);
+        if (incomplete != null && closedBarTrigger) {
+            deferred.merge(strategy.getId(), triggeringKlineTime, Math::max);
+            // 补数可能恰好在记录之前结束，通知已经发过，这里再查一次
+            incomplete = findCatchingUp(strategy, configs);
+            if (incomplete == null && deferred.remove(strategy.getId()) == null) {
+                return;
+            }
+        }
+        if (incomplete != null) {
+            log.warn("Strategy [{}] deferred: {} K-line backfill not finished", strategy.getName(), incomplete.getCode());
+            return;
+        }
+
         // 创建 LiveBarProvider（封装 K 线查询细节：onlyClosedKlines 过滤、翻转升序、触发时间锁定）
         LiveBarProvider barProvider = new LiveBarProvider(
                 klineStore, properties,
@@ -215,6 +324,10 @@ public class StrategyEngineService {
         if (!IndicatorCalculationEngine.hasEnoughData(results)) {
             log.debug("Strategy [{}] skipped: no interval has sufficient K-line data", strategy.getName());
             return;
+        }
+
+        if (closedBarTrigger) {
+            lastEvaluated.put(strategy.getId(), new Evaluated(strategy.getInterval(), triggeringKlineTime));
         }
 
         // 获取主周期最近 bar（用于信号的 price / signalTime；barProvider 保持触发时间锁定）

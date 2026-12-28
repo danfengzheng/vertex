@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scorer.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.service.chain.scorer.ScoreDimension;
 import com.vertex.service.chain.scorer.TokenScorer;
 import com.vertex.service.chain.source.NewTokenRawData;
@@ -32,6 +33,7 @@ import java.math.BigDecimal;
  * 买盘压力           4     ≥0.7→4, ≥0.6→3, ≥0.5→2, ≥0.4→1, else 0
  * </pre>
  */
+@ConditionalOnChainEnabled
 @Component
 public class MarketScorer implements TokenScorer {
 

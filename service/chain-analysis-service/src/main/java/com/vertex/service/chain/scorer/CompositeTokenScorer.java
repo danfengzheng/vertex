@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scorer;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.service.chain.source.NewTokenRawData;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -17,6 +18,7 @@ import java.util.Map;
  * 参考 {@code CompositeTradeNotifier} 模式。
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Component
 @RequiredArgsConstructor
 public class CompositeTokenScorer {

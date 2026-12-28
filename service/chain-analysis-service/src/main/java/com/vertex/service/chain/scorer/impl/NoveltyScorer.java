@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scorer.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.service.chain.scorer.ScoreDimension;
 import com.vertex.service.chain.scorer.TokenScorer;
 import com.vertex.service.chain.source.NewTokenRawData;
@@ -29,6 +30,7 @@ import org.springframework.stereotype.Component;
  * 买盘强度           2     buyPressure ≥ 0.7→2, ≥ 0.55→1, else 0
  * </pre>
  */
+@ConditionalOnChainEnabled
 @Component
 public class NoveltyScorer implements TokenScorer {
 

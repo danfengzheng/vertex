@@ -1,5 +1,6 @@
 package com.vertex.service.chain.source.bnb;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.alibaba.fastjson2.JSONObject;
 import com.vertex.service.chain.config.ChainAnalysisProperties;
 import com.vertex.service.chain.source.ChainDataSource;
@@ -29,6 +30,7 @@ import java.util.Set;
  * </ul>
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Component
 @ConditionalOnProperty(prefix = "vertex.chain.bnb", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class BnbChainDataSource implements ChainDataSource {

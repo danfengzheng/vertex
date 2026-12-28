@@ -1,6 +1,7 @@
 package com.vertex.service.strategy.engine;
 
 import com.vertex.model.entity.quote.KLine;
+import com.vertex.service.quote.event.KLineCatchUpIdleEvent;
 import com.vertex.service.quote.event.KLineEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -25,6 +26,13 @@ import java.util.stream.Collectors;
 public class StrategyEventListener {
 
     private final StrategyEngineService engineService;
+
+    /** 补数结束：补做期间被跳过的评估 */
+    @Async
+    @EventListener
+    public void onCatchUpIdle(KLineCatchUpIdleEvent event) {
+        engineService.evaluateDeferred();
+    }
 
     @Async
     @EventListener

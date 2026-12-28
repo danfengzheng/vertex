@@ -1,5 +1,6 @@
 package com.vertex.service.chain.service.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.vertex.api.chain.IChainSourceConfigService;
 import com.vertex.common.core.exception.BizException;
@@ -18,6 +19,7 @@ import java.util.stream.Collectors;
  * 链上数据源配置服务实现
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Service
 @RequiredArgsConstructor
 public class ChainSourceConfigServiceImpl implements IChainSourceConfigService {

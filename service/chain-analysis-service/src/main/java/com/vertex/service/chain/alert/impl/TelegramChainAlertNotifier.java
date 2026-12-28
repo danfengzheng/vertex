@@ -1,5 +1,6 @@
 package com.vertex.service.chain.alert.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.model.entity.chain.AlertRule;
 import com.vertex.model.entity.chain.ChainToken;
 import com.vertex.model.entity.chain.ChainTokenMetrics;
@@ -22,6 +23,7 @@ import java.math.RoundingMode;
  * 仅在 {@code vertex.chain.telegram.enabled=true} 时激活。
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Component
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "vertex.chain.telegram", name = "enabled", havingValue = "true")

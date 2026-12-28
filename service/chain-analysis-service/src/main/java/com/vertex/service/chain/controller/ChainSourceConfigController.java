@@ -1,5 +1,6 @@
 package com.vertex.service.chain.controller;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.api.chain.IChainSourceConfigService;
 import com.vertex.model.dto.chain.ChainSourceConfigUpdateDTO;
 import com.vertex.model.vo.chain.ChainSourceConfigVO;
@@ -18,6 +19,7 @@ import java.util.List;
  */
 @Tag(name = "链上数据源配置")
 @Validated
+@ConditionalOnChainEnabled
 @RestController
 @RequestMapping("/admin/chain/source-config")
 @RequiredArgsConstructor

@@ -119,7 +119,11 @@ class LiveTargetStrategyRulesTest {
         assertTrue(message(() -> service.setAutoTrade(7L, 1)).contains("双向持仓"));
         h.fake.hedge = true;
         h.fake.modeQueryFails = true;
-        assertTrue(message(() -> service.enable(7L)).contains("双向持仓"));
+        // 查询失败与单向持仓分开提示，仍然拒绝启用
+        String failed = message(() -> service.enable(7L));
+        assertTrue(failed.contains("无法查询账户持仓模式") && failed.contains("API 密钥"), failed);
+        assertTrue(!failed.contains("切换为双向持仓"), failed);
+        assertEquals(0, stored(7).getEnabled());
         h.fake.modeQueryFails = false;
         service.enable(7L);
         service.setAutoTrade(7L, 1);

@@ -3,20 +3,36 @@ package com.vertex.service.quote.service;
 import com.vertex.api.quote.IKLineService;
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
+import com.vertex.service.quote.event.KLineCatchUpIdleEvent;
+import com.vertex.service.quote.source.rest.KLineFetchException;
 import com.vertex.service.quote.source.rest.KLineRestClient;
 import com.vertex.service.quote.store.KLineStore;
+import com.vertex.service.quote.watchdog.TelegramAlerter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 
 /**
  * K 线缺口回填服务
  * <p>
  * 对指定 (exchange, symbol, interval) 在 [startTime, endTime] 范围内从交易所 REST 拉取并仅写入缺失 bar。
  * 供定时缺口检查任务、手动 backfill 接口与策略预热复用。
+ * <p>
+ * {@link #catchUp} 把数据补到“最后一根已收盘 K 线”，预热、断线重连、实时推送接不上时共用。
+ * 补入的历史 K 线不发布 KLineEvent，不会触发信号策略。
  */
 @Slf4j
 @Service
@@ -119,5 +135,223 @@ public class QuoteBackfillService {
             }
         }
         return totalCount;
+    }
+
+    // ==================== 补到最新 ====================
+
+    /** 周期达到 3 天及以上时交易所开盘时间不按纪元对齐，不能靠根数判断是否完整 */
+    private static final long UNALIGNED_STEP_MS = 259_200_000L;
+    /** 本机时钟可能略快于交易所：收盘不足 1 秒的 K 线仍按未收盘处理 */
+    private static final long CLOSE_MARGIN_MS = 1_000L;
+
+    private final Map<String, Object> keyLocks = new ConcurrentHashMap<>();
+    /** 正在执行或排队中的补数次数 */
+    private final Map<String, AtomicInteger> running = new ConcurrentHashMap<>();
+    /** 失败待重试：key → 需要从哪根开始补 */
+    private final Map<String, Pending> failed = new ConcurrentHashMap<>();
+    private final ExecutorService catchUpExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "kline-catchup");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final int ALERT_AFTER_ATTEMPTS = 3;
+
+    @Autowired(required = false)
+    private TelegramAlerter alerter;
+
+    @Autowired(required = false)
+    private ApplicationEventPublisher eventPublisher;
+
+    private LongSupplier clock = System::currentTimeMillis;
+    /** 两次请求的最小间隔。klines 权重 2，限额 6000/分钟，100ms 间隔最多占 1200/分钟 */
+    private long requestIntervalMs = 100;
+    private long lastRequestMs;
+    private volatile long blockedUntilMs;
+
+    private record Pending(String exchange, String symbol, KLineInterval interval, long from, int attempts) {}
+
+    /** 仅测试使用 */
+    void configureForTest(LongSupplier clock, long requestIntervalMs) {
+        this.clock = clock;
+        this.requestIntervalMs = requestIntervalMs;
+    }
+
+    /** 目前只有币安支持按时间范围正向翻页（OKX 客户端的 before/after 参数不支持） */
+    public boolean supportsCatchUp(String exchange) {
+        return !"okx".equalsIgnoreCase(exchange);
+    }
+
+    /** 该周期是否有补数在进行或失败待重试（此时本地数据可能有洞） */
+    public boolean isCatchingUp(String exchange, String symbol, KLineInterval interval) {
+        String key = key(exchange, symbol, interval);
+        AtomicInteger count = running.get(key);
+        return (count != null && count.get() > 0) || failed.containsKey(key);
+    }
+
+    /**
+     * 补齐从 fromTime 到最后一根已收盘 K 线之间的全部缺口。只写入已收盘的 K 线，
+     * 按交易所单次上限分块，完整的分块不发请求。失败时记录下来，由 {@link #retryFailed} 重试。
+     *
+     * @return 写入条数（失败时为失败前已写入的条数）
+     */
+    public int catchUp(String exchange, String symbol, KLineInterval interval, long fromTime) {
+        AtomicInteger count = mark(exchange, symbol, interval);
+        try {
+            return doCatchUp(exchange, symbol, interval, fromTime);
+        } finally {
+            done(count, exchange, symbol, interval);
+        }
+    }
+
+    /**
+     * 提前把该周期标记为“补数中”，用于订阅之前就知道马上要预热的周期。
+     * 调用返回值解除标记，重复调用无副作用。调用方必须保证异常路径也会解除。
+     */
+    public Runnable hold(String exchange, String symbol, KLineInterval interval) {
+        AtomicInteger count = mark(exchange, symbol, interval);
+        AtomicBoolean released = new AtomicBoolean();
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                done(count, exchange, symbol, interval);
+            }
+        };
+    }
+
+    /**
+     * 异步补数。返回前就已标记为“补数中”，调用方随后发布的事件能看到这个标记。
+     */
+    public void requestCatchUp(String exchange, String symbol, KLineInterval interval, long fromTime) {
+        if (!supportsCatchUp(exchange)) {
+            return;
+        }
+        AtomicInteger count = mark(exchange, symbol, interval);
+        catchUpExecutor.execute(() -> {
+            try {
+                doCatchUp(exchange, symbol, interval, fromTime);
+            } finally {
+                done(count, exchange, symbol, interval);
+            }
+        });
+    }
+
+    @Scheduled(fixedDelay = 60_000L, initialDelay = 60_000L)
+    public void retryFailed() {
+        if (clock.getAsLong() < blockedUntilMs) {
+            return;
+        }
+        for (Pending p : List.copyOf(failed.values())) {
+            AtomicInteger count = running.get(key(p.exchange(), p.symbol(), p.interval()));
+            if (count == null || count.get() == 0) {
+                requestCatchUp(p.exchange(), p.symbol(), p.interval(), p.from());
+            }
+        }
+    }
+
+    private AtomicInteger mark(String exchange, String symbol, KLineInterval interval) {
+        AtomicInteger count = running.computeIfAbsent(key(exchange, symbol, interval), k -> new AtomicInteger());
+        count.incrementAndGet();
+        return count;
+    }
+
+    private void done(AtomicInteger count, String exchange, String symbol, KLineInterval interval) {
+        count.decrementAndGet();
+        if (eventPublisher != null && !isCatchingUp(exchange, symbol, interval)) {
+            try {
+                eventPublisher.publishEvent(new KLineCatchUpIdleEvent(exchange, symbol, interval));
+            } catch (Exception e) {
+                log.warn("[CatchUp] idle event for {} {} {} failed: {}",
+                        exchange, symbol, interval.getCode(), e.getMessage());
+            }
+        }
+    }
+
+    private int doCatchUp(String exchange, String symbol, KLineInterval interval, long fromTime) {
+        String key = key(exchange, symbol, interval);
+        synchronized (keyLocks.computeIfAbsent(key, k -> new Object())) {
+            // 之前失败过的话，从更早的起点补起
+            Pending previous = failed.get(key);
+            long from = previous == null ? fromTime : Math.min(fromTime, previous.from());
+            long step = interval.getMillis();
+            boolean aligned = step < UNALIGNED_STEP_MS;
+            long cursor = aligned ? Math.floorDiv(from, step) * step : from;
+            int written = 0;
+            int requests = 0;
+            long startedAt = clock.getAsLong();
+            try {
+                KLineRestClient client = restClients.stream()
+                        .filter(c -> exchange.equalsIgnoreCase(c.exchangeCode()))
+                        .findFirst()
+                        .orElseThrow(() -> new KLineFetchException("no REST client for " + exchange, 0));
+                long span = step * BATCH_LIMIT_BINANCE;
+                for (; cursor < clock.getAsLong(); cursor += span) {
+                    long now = clock.getAsLong();
+                    long chunkEnd = Math.min(cursor + span - 1, now);
+                    if (aligned) {
+                        long expected = Math.min((chunkEnd - cursor) / step + 1, (now - cursor) / step);
+                        if (expected <= 0) {
+                            break;
+                        }
+                        long present = klineStore.query(exchange, symbol, interval, cursor, chunkEnd,
+                                        BATCH_LIMIT_BINANCE, true).stream()
+                                .filter(k -> !Boolean.FALSE.equals(k.getClosed()))
+                                .count();
+                        if (present >= expected) {
+                            continue;
+                        }
+                    }
+                    throttle();
+                    long requestStart = clock.getAsLong();
+                    List<KLine> batch = client.fetchKLinesOrThrow(symbol, interval, cursor, chunkEnd,
+                            BATCH_LIMIT_BINANCE);
+                    requests++;
+                    List<KLine> closed = new ArrayList<>(batch.size());
+                    for (KLine k : batch) {
+                        long closeTime = k.getCloseTime() != null ? k.getCloseTime() : k.getOpenTime() + step - 1;
+                        if (closeTime + CLOSE_MARGIN_MS < requestStart) {
+                            k.setClosed(true);
+                            closed.add(k);
+                        }
+                    }
+                    written += klineStore.saveBatchFillingGapsOnly(closed).size();
+                }
+                failed.remove(key);
+                if (requests > 0) {
+                    log.info("[CatchUp] {} {} {} from {}: {} bars written, {} requests, {} ms",
+                            exchange, symbol, interval.getCode(), from, written, requests,
+                            clock.getAsLong() - startedAt);
+                }
+            } catch (Exception e) {
+                if (e instanceof KLineFetchException f && f.getRetryAfterMs() > 0) {
+                    blockedUntilMs = clock.getAsLong() + f.getRetryAfterMs();
+                }
+                int attempts = previous == null ? 1 : previous.attempts() + 1;
+                // 已经补完的分块不用再查，从失败的分块续补
+                failed.put(key, new Pending(exchange, symbol, interval, Math.max(from, cursor), attempts));
+                log.warn("[CatchUp] {} {} {} failed (attempt {}), will retry: {}",
+                        exchange, symbol, interval.getCode(), attempts, e.getMessage());
+                if (attempts == ALERT_AFTER_ATTEMPTS && alerter != null) {
+                    alerter.alert("K 线补数连续 " + attempts + " 次失败: " + key
+                            + "。补齐之前用到该周期的信号策略不做评估，每分钟自动重试。");
+                }
+            }
+            return written;
+        }
+    }
+
+    private synchronized void throttle() throws InterruptedException {
+        long now = System.currentTimeMillis();
+        if (clock.getAsLong() < blockedUntilMs) {
+            throw new KLineFetchException("rate limited, waiting", 0);
+        }
+        long wait = lastRequestMs + requestIntervalMs - now;
+        if (wait > 0) {
+            Thread.sleep(wait);
+        }
+        lastRequestMs = System.currentTimeMillis();
+    }
+
+    private static String key(String exchange, String symbol, KLineInterval interval) {
+        return exchange + ":" + symbol + ":" + interval.getCode();
     }
 }

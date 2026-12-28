@@ -1,5 +1,6 @@
 package com.vertex.service.chain.source.bnb;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.alibaba.fastjson2.JSONObject;
 import com.vertex.api.chain.IChainSourceConfigService;
 import com.vertex.model.entity.chain.ChainSourceConfig;
@@ -31,6 +32,7 @@ import java.util.Set;
  * 启用配置：{@code vertex.chain.binance-alpha.enabled=true}
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Component
 public class BinanceAlphaDataSource implements ChainDataSource {
 

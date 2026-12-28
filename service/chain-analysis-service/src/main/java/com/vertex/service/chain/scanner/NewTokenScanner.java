@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scanner;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.service.chain.config.ChainAnalysisProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,6 +19,7 @@ import java.util.Random;
  * 默认配置下为 300s ~ 900s（5~15 分钟）。
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Component
 @RequiredArgsConstructor
 public class NewTokenScanner {

@@ -461,19 +461,22 @@ public class StrategyServiceImpl implements IStrategyService {
         strategy.setEnabled(1);
         strategyMapper.updateById(strategy);
 
-        // 自动连接数据源并订阅行情
-        autoSubscribe(strategy);
+        // 订阅之前就把要预热的周期标记为“补数中”，订阅后到预热完成前的收盘事件会延后评估
+        try (StrategyDataWarmupService.WarmupHold hold = dataWarmupService.hold(strategy)) {
+            // 自动连接数据源并订阅行情
+            autoSubscribe(strategy);
 
-        // 检查历史K线数据是否充足，不足则自动补全
-        try {
-            int backfilled = dataWarmupService.warmup(strategy);
-            if (backfilled > 0) {
-                log.info("[Enable] Strategy '{}' data warmup: {} K-lines backfilled.",
-                        strategy.getName(), backfilled);
+            // 检查历史K线数据是否充足，不足则自动补全
+            try {
+                int backfilled = dataWarmupService.warmup(strategy, hold);
+                if (backfilled > 0) {
+                    log.info("[Enable] Strategy '{}' data warmup: {} K-lines backfilled.",
+                            strategy.getName(), backfilled);
+                }
+            } catch (Exception e) {
+                log.error("[Enable] Data warmup failed for strategy '{}': {}",
+                        strategy.getName(), e.getMessage(), e);
             }
-        } catch (Exception e) {
-            log.error("[Enable] Data warmup failed for strategy '{}': {}",
-                    strategy.getName(), e.getMessage(), e);
         }
     }
 
@@ -863,8 +866,12 @@ public class StrategyServiceImpl implements IStrategyService {
             throw targetParam("交易服务不可用，无法确认账户持仓模式");
         }
         PositionMode mode = accountService.getPositionMode(s.getAccountId());
-        if (mode != PositionMode.HEDGE) {
+        if (mode == PositionMode.ONE_WAY) {
             throw targetParam("启用实盘 TARGET 前账户必须是双向持仓，请到币安把该账户切换为双向持仓模式");
+        }
+        if (mode != PositionMode.HEDGE) {
+            throw targetParam("无法查询账户持仓模式，未启用。请检查该账户的 API 密钥是否有效、"
+                    + "是否开启合约权限（含 IP 白名单），以及服务器到币安的网络");
         }
         validateTargetLiveConsistency(s);
     }

@@ -207,7 +207,7 @@ class V48ScriptTest {
 
         assertDoesNotThrow(() -> service.enable(SLOW_ID), "慢腿字段应能通过后端 TARGET 校验");
         assertEquals(1, strategy.getEnabled());
-        verify(warmup).warmup(strategy);
+        verify(warmup).warmup(org.mockito.ArgumentMatchers.eq(strategy), org.mockito.ArgumentMatchers.any());
 
         // 校验确实在生效：任一带入不该有的值都会被拒绝
         Strategy bad = toStrategy(slow);

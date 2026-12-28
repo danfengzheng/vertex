@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scanner;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.vertex.model.entity.chain.ChainToken;
@@ -37,6 +38,7 @@ import java.util.Set;
  * 用于持续跟踪代币的动态变化。
  */
 @Slf4j
+@ConditionalOnChainEnabled
 @Service
 @RequiredArgsConstructor
 public class ChainTokenScanService {

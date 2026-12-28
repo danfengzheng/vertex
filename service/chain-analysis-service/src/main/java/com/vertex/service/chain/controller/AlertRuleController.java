@@ -1,5 +1,6 @@
 package com.vertex.service.chain.controller;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.api.chain.IAlertRuleService;
 import com.vertex.common.core.page.PageResult;
 import com.vertex.model.dto.chain.AlertRuleCreateDTO;
@@ -19,6 +20,7 @@ import com.vertex.common.core.annotation.RequiresPermission;
  */
 @Tag(name = "链上告警规则")
 @Validated
+@ConditionalOnChainEnabled
 @RestController
 @RequestMapping("/admin/chain/alert-rule")
 @RequiredArgsConstructor

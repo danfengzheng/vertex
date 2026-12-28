@@ -30,4 +30,13 @@ public interface KLineRestClient {
      */
     List<KLine> fetchKLines(String symbol, KLineInterval interval,
                             Long startTime, Long endTime, int limit);
+
+    /**
+     * 与 {@link #fetchKLines} 相同，但请求失败时抛 {@link KLineFetchException}，
+     * 让补数逻辑区分“交易所没有数据”和“请求失败”。
+     */
+    default List<KLine> fetchKLinesOrThrow(String symbol, KLineInterval interval,
+                                           Long startTime, Long endTime, int limit) {
+        return fetchKLines(symbol, interval, startTime, endTime, limit);
+    }
 }

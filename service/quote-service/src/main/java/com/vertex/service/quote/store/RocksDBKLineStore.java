@@ -27,7 +27,7 @@ public class RocksDBKLineStore implements KLineStore {
     private final RocksDBManager rocksDBManager;
 
     @Override
-    public void save(KLine kline) {
+    public synchronized void save(KLine kline) {
         try {
             String key = buildKey(kline);
             byte[] value = JSON.toJSONBytes(kline);
@@ -39,7 +39,7 @@ public class RocksDBKLineStore implements KLineStore {
     }
 
     @Override
-    public void saveBatch(List<KLine> klines) {
+    public synchronized void saveBatch(List<KLine> klines) {
         try {
             Map<String, byte[]> entries = new LinkedHashMap<>();
             for (KLine kline : klines) {
@@ -53,7 +53,7 @@ public class RocksDBKLineStore implements KLineStore {
     }
 
     @Override
-    public List<KLine> saveBatchFillingGapsOnly(List<KLine> klines) {
+    public synchronized List<KLine> saveBatchFillingGapsOnly(List<KLine> klines) {
         if (klines == null || klines.isEmpty()) {
             return Collections.emptyList();
         }

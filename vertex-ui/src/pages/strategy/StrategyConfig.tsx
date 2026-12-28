@@ -868,9 +868,13 @@ export const StrategyConfig = () => {
           okText: t('common.confirm'),
           cancelText: t('common.cancel'),
           onOk: async () => {
-            await strategyApi.enable(record.id);
-            message.success(t('message.strategy.enableAndSubscribed'));
-            loadData();
+            try {
+              await strategyApi.enable(record.id);
+              message.success(t('message.strategy.enableAndSubscribed'));
+              loadData();
+            } catch {
+              // 失败原因由请求拦截器提示；这里不再抛出，让确认框关闭
+            }
           },
         });
         return;

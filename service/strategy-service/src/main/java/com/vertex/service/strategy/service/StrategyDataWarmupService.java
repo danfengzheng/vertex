@@ -18,6 +18,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 策略数据预热服务
@@ -39,6 +40,42 @@ public class StrategyDataWarmupService {
     private final QuoteBackfillService quoteBackfillService;
 
     /**
+     * 预热期间的“补数中”标记。订阅之前取得，每个周期预热完成或失败后解除；
+     * close 解除剩下的全部，异常路径靠它保证不留下永久标记。
+     */
+    public static final class WarmupHold implements AutoCloseable {
+        private final Map<KLineInterval, Runnable> releases = new ConcurrentHashMap<>();
+
+        private void release(KLineInterval interval) {
+            Runnable release = releases.remove(interval);
+            if (release != null) {
+                release.run();
+            }
+        }
+
+        @Override
+        public void close() {
+            List.copyOf(releases.keySet()).forEach(this::release);
+        }
+    }
+
+    /** 把本次要预热的全部周期标记为“补数中”。策略配置无法解析时返回空标记，错误留给 warmup 报。 */
+    public WarmupHold hold(Strategy strategy) {
+        WarmupHold hold = new WarmupHold();
+        try {
+            for (KLineInterval interval : requiredBars(strategy).keySet()) {
+                Runnable release = quoteBackfillService.hold(strategy.getExchange(), strategy.getSymbol(), interval);
+                if (release != null) {
+                    hold.releases.put(interval, release);
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[DataWarmup] Cannot mark intervals of strategy '{}': {}", strategy.getName(), e.getMessage());
+        }
+        return hold;
+    }
+
+    /**
      * 检查并预热策略所需数据（支持多周期）。
      * <p>
      * 按指标的有效周期分组，每个周期独立检查和补全。
@@ -47,17 +84,48 @@ public class StrategyDataWarmupService {
      * @return 补全的 K 线数量，0 表示数据已充足无需补全
      */
     public int warmup(Strategy strategy) {
+        try (WarmupHold hold = hold(strategy)) {
+            return warmup(strategy, hold);
+        }
+    }
+
+    /** 同 {@link #warmup(Strategy)}，使用订阅之前已经取得的标记，逐个周期解除。 */
+    public int warmup(Strategy strategy, WarmupHold hold) {
+        int totalBackfilled = 0;
+        for (var entry : requiredBars(strategy).entrySet()) {
+            try {
+                totalBackfilled += ensureBars(strategy, entry.getKey(), entry.getValue());
+            } catch (Exception e) {
+                log.error("[DataWarmup] Strategy '{}' interval {} failed: {}",
+                        strategy.getName(), entry.getKey().getCode(), e.getMessage(), e);
+            } finally {
+                if (hold != null) {
+                    hold.release(entry.getKey());
+                }
+            }
+        }
+        return totalBackfilled;
+    }
+
+    /**
+     * 各周期需要的 K 线根数。
+     * <p>
+     * 信号策略的根数与 {@link com.vertex.service.strategy.engine.StrategyEngineService} 的查询量对齐：
+     * {@code min(required × warmupMultiplier + 10, maxKlineHistory)}
+     * 确保重启后 EMA/MACD 等状态型指标的冷启动基准与回测完全一致，避免信号时间偏差。
+     */
+    private Map<KLineInterval, Integer> requiredBars(Strategy strategy) {
         if (StrategyType.isTarget(strategy.getStrategyType())) {
-            return warmupTarget(strategy);
+            return Map.of(KLineInterval.H4, ChannelTargetCalculator.WINDOW_SIZE);
         }
         List<StrategyIndicatorConfig> configs = JSON.parseArray(
                 strategy.getIndicatorConfigs(), StrategyIndicatorConfig.class);
         if (configs == null || configs.isEmpty()) {
             log.debug("[DataWarmup] Strategy '{}' has no indicator configs, skip.", strategy.getName());
-            return 0;
+            return Map.of();
         }
 
-        // 1. 按周期分组，每组计算 max requiredDataPoints
+        // 按周期分组，每组计算 max requiredDataPoints
         Map<KLineInterval, Integer> requiredByInterval = new HashMap<>();
         for (StrategyIndicatorConfig config : configs) {
             KLineInterval iv = config.getInterval() != null
@@ -73,86 +141,43 @@ public class StrategyDataWarmupService {
             }
         }
 
-        // 2. 每个周期独立检查和补全
-        int totalBackfilled = 0;
-        for (var entry : requiredByInterval.entrySet()) {
-            totalBackfilled += warmupInterval(strategy, entry.getKey(), entry.getValue());
-        }
-        return totalBackfilled;
-    }
-
-    /**
-     * TARGET（4h 通道档位）策略的预热：固定需要 4h K 线、至少 {@link ChannelTargetCalculator#WINDOW_SIZE} 根，
-     * 不受 maxKlineHistory（500）限制。
-     */
-    private int warmupTarget(Strategy strategy) {
-        int required = ChannelTargetCalculator.WINDOW_SIZE;
-        List<KLine> existingData = klineStore.query(
-                strategy.getExchange(), strategy.getSymbol(), KLineInterval.H4, null, null, required, false);
-        int existingCount = existingData == null ? 0 : existingData.size();
-        if (existingCount >= required) {
-            long minOpen = existingData.stream().mapToLong(KLine::getOpenTime).min().orElse(0L);
-            long maxOpen = existingData.stream().mapToLong(KLine::getOpenTime).max().orElse(0L);
-            int filled = minOpen < maxOpen
-                    ? quoteBackfillService.fillGapsInRange(
-                            strategy.getExchange(), strategy.getSymbol(), KLineInterval.H4, minOpen, maxOpen)
-                    : 0;
-            log.info("[DataWarmup] TARGET strategy '{}' H4 data sufficient: {} K-lines available, filled {} gap bars.",
-                    strategy.getName(), existingCount, filled);
-            return filled;
-        }
-        log.info("[DataWarmup] TARGET strategy '{}' H4 data insufficient: {}/{}, starting backfill...",
-                strategy.getName(), existingCount, required);
-        return backfillViaRest(strategy, KLineInterval.H4, required);
-    }
-
-    /**
-     * 预热单个周期的K线数据。
-     * <p>
-     * fetchSize 与 {@link com.vertex.service.strategy.engine.StrategyEngineService} 的查询量对齐：
-     * {@code min(required × warmupMultiplier + 10, maxKlineHistory)}
-     * 确保重启后 EMA/MACD 等状态型指标的冷启动基准与回测完全一致，避免信号时间偏差。
-     */
-    private int warmupInterval(Strategy strategy, KLineInterval interval, int requiredDataPoints) {
         int warmupMultiplier = properties.getEngine().getWarmupMultiplier();
-        int maxKlineHistory  = properties.getEngine().getMaxKlineHistory();
-        // 与 StrategyEngineService 查询量完全对齐
-        int fetchSize = Math.min(requiredDataPoints * warmupMultiplier + 10, maxKlineHistory);
+        int maxKlineHistory = properties.getEngine().getMaxKlineHistory();
+        requiredByInterval.replaceAll((iv, required) -> Math.min(required * warmupMultiplier + 10, maxKlineHistory));
+        return requiredByInterval;
+    }
 
-        // 查询 RocksDB 中现有数据量
-        List<KLine> existingData = klineStore.query(
-                strategy.getExchange(),
-                strategy.getSymbol(),
-                interval,
-                null, null,
-                fetchSize,
-                false  // 降序查最新
-        );
+    /**
+     * 保证本地数据足够 required 根、且从现有最早一根到最后一根已收盘 K 线之间没有缺口。
+     * 只看“库里最晚一根”会漏掉停机期间的空档。
+     */
+    private int ensureBars(Strategy strategy, KLineInterval interval, int required) {
+        List<KLine> existing = klineStore.query(strategy.getExchange(), strategy.getSymbol(), interval,
+                null, null, required, false);
+        int count = existing == null ? 0 : existing.size();
+        long minOpen = count == 0 ? Long.MAX_VALUE
+                : existing.stream().mapToLong(KLine::getOpenTime).min().orElse(Long.MAX_VALUE);
 
-        int existingCount = existingData.size();
-
-        if (existingCount >= fetchSize) {
-            log.info("[DataWarmup] Strategy '{}' interval {} data sufficient: {}/{} K-lines available, filling any gaps in range.",
-                    strategy.getName(), interval.getCode(), existingCount, fetchSize);
-            long minOpen = existingData.stream().mapToLong(KLine::getOpenTime).min().orElse(0L);
-            long maxOpen = existingData.stream().mapToLong(KLine::getOpenTime).max().orElse(0L);
-            if (minOpen < maxOpen) {
-                int filled = quoteBackfillService.fillGapsInRange(
-                        strategy.getExchange(), strategy.getSymbol(), interval, minOpen, maxOpen);
-                if (filled > 0) {
-                    log.info("[DataWarmup] Strategy '{}' interval {} filled {} gap bars.", strategy.getName(), interval.getCode(), filled);
-                }
-                return filled;
+        if (quoteBackfillService.supportsCatchUp(strategy.getExchange())) {
+            long from = minOpen;
+            if (count < required) {
+                // 根数不够：至少从 required 根之前拉起（多留两根给未收盘和边界）
+                from = Math.min(from, System.currentTimeMillis() - (required + 2L) * interval.getMillis());
             }
-            return 0;
+            int written = quoteBackfillService.catchUp(
+                    strategy.getExchange(), strategy.getSymbol(), interval, from);
+            log.info("[DataWarmup] Strategy '{}' interval {}: {}/{} K-lines before warmup, {} written.",
+                    strategy.getName(), interval.getCode(), count, required, written);
+            return written;
         }
 
-        log.info("[DataWarmup] Strategy '{}' interval {} data insufficient: {}/{} "
-                        + "(required={} × warmup={} + 10, capped at {}), starting backfill...",
-                strategy.getName(), interval.getCode(), existingCount, fetchSize,
-                requiredDataPoints, warmupMultiplier, maxKlineHistory);
-
-        return backfillViaRest(strategy, interval, fetchSize);
+        // OKX：REST 不支持按区间正向翻页，沿用原做法
+        if (count >= required) {
+            long maxOpen = existing.stream().mapToLong(KLine::getOpenTime).max().orElse(0L);
+            return minOpen < maxOpen ? quoteBackfillService.fillGapsInRange(
+                    strategy.getExchange(), strategy.getSymbol(), interval, minOpen, maxOpen) : 0;
+        }
+        return backfillViaRest(strategy, interval, required);
     }
 
     /**

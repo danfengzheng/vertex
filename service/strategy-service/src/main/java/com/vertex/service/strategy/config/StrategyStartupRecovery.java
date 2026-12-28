@@ -9,6 +9,7 @@ import com.vertex.model.entity.strategy.StrategyType;
 import com.vertex.service.quote.source.QuoteDataSource;
 import com.vertex.service.strategy.mapper.StrategyMapper;
 import com.vertex.service.strategy.service.StrategyDataWarmupService;
+import com.vertex.service.strategy.service.StrategyDataWarmupService.WarmupHold;
 import com.vertex.service.strategy.target.TargetStrategyProcessor;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -17,6 +18,7 @@ import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 
 import java.util.*;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 /**
@@ -39,6 +41,17 @@ public class StrategyStartupRecovery {
     /** TARGET 策略启动后补跑一次错过的 4h K 线 */
     private final TargetStrategyProcessor targetStrategyProcessor;
 
+    private Executor warmupExecutor = task -> {
+        Thread thread = new Thread(task, "kline-warmup");
+        thread.setDaemon(true);
+        thread.start();
+    };
+
+    /** 仅测试使用：改成同步执行 */
+    public void setWarmupExecutor(Executor warmupExecutor) {
+        this.warmupExecutor = warmupExecutor;
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public void recoverSubscriptions() {
         log.info("[StartupRecovery] Checking for enabled strategies to recover subscriptions...");
@@ -57,6 +70,25 @@ public class StrategyStartupRecovery {
         log.info("[StartupRecovery] Found {} enabled strategies, recovering...",
                 enabledStrategies.size());
 
+        // 订阅之前就把要预热的周期全部标记为“补数中”：订阅后到预热轮到它之前，到来的收盘事件不能用有洞的数据评估
+        List<WarmupHold> holds = new ArrayList<>();
+        boolean handedOver = false;
+        try {
+            for (Strategy strategy : enabledStrategies) {
+                holds.add(dataWarmupService.hold(strategy));
+            }
+            subscribeAll(enabledStrategies);
+            // 预热可能要补几个月的数据，放到单独线程，不拖住 ApplicationReadyEvent 上的其他监听器（如止损检查）
+            warmupExecutor.execute(() -> warmupAndCatchUp(enabledStrategies, holds));
+            handedOver = true;
+        } finally {
+            if (!handedOver) {
+                releaseAll(holds);
+            }
+        }
+    }
+
+    private void subscribeAll(List<Strategy> enabledStrategies) {
         // 2. 按交易所分组，同一交易所只建立一次连接
         Map<String, List<Strategy>> groupByExchange = enabledStrategies.stream()
                 .collect(Collectors.groupingBy(s -> s.getExchange().toLowerCase()));
@@ -74,17 +106,28 @@ public class StrategyStartupRecovery {
         }
 
         log.info("[StartupRecovery] Subscription recovery completed, starting data warmup...");
+    }
 
-        // 3. 数据预热：检查每个策略的 K 线数据是否充足，不足则自动补全
+    private static void releaseAll(List<WarmupHold> holds) {
+        holds.stream().filter(Objects::nonNull).forEach(WarmupHold::close);
+    }
+
+    private void warmupAndCatchUp(List<Strategy> enabledStrategies, List<WarmupHold> holds) {
+        long startedAt = System.currentTimeMillis();
+        // 3. 数据预热：补齐到最后一根已收盘的 K 线
         int totalBackfilled = 0;
-        for (Strategy strategy : enabledStrategies) {
-            try {
-                int count = dataWarmupService.warmup(strategy);
-                totalBackfilled += count;
-            } catch (Exception e) {
-                log.error("[StartupRecovery] Data warmup failed for strategy '{}': {}",
-                        strategy.getName(), e.getMessage(), e);
+        try {
+            for (int i = 0; i < enabledStrategies.size(); i++) {
+                Strategy strategy = enabledStrategies.get(i);
+                try (WarmupHold hold = holds.get(i)) {
+                    totalBackfilled += dataWarmupService.warmup(strategy, hold);
+                } catch (Exception e) {
+                    log.error("[StartupRecovery] Data warmup failed for strategy '{}': {}",
+                            strategy.getName(), e.getMessage(), e);
+                }
             }
+        } finally {
+            releaseAll(holds);
         }
 
         if (totalBackfilled > 0) {
@@ -101,7 +144,7 @@ public class StrategyStartupRecovery {
             log.error("[StartupRecovery] TARGET catch-up failed, the minute task will retry: {}", e.getMessage(), e);
         }
 
-        log.info("[StartupRecovery] Full recovery completed.");
+        log.info("[StartupRecovery] Full recovery completed in {} ms.", System.currentTimeMillis() - startedAt);
     }
 
     /**

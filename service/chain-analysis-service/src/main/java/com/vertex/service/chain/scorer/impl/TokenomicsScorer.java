@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scorer.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.service.chain.scorer.ScoreDimension;
 import com.vertex.service.chain.scorer.TokenScorer;
 import com.vertex.service.chain.source.NewTokenRawData;
@@ -17,6 +18,7 @@ import java.math.BigDecimal;
  * LP 池占比           4    ≥20%→4, ≥10%→2, ≥5%→1, else 0
  * </pre>
  */
+@ConditionalOnChainEnabled
 @Component
 public class TokenomicsScorer implements TokenScorer {
 

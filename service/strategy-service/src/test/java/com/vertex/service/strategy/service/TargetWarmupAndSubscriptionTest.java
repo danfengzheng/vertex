@@ -45,6 +45,7 @@ class TargetWarmupAndSubscriptionTest {
 
     @BeforeEach
     void setUp() {
+        when(backfill.supportsCatchUp("binance")).thenReturn(true);
         when(rest.exchangeCode()).thenReturn("binance");
         target = new Strategy();
         target.setId(7L);
@@ -69,22 +70,22 @@ class TargetWarmupAndSubscriptionTest {
         assertEquals(500, properties.getEngine().getMaxKlineHistory());
         when(store.query(eq("binance"), eq("ETHUSDT"), eq(KLineInterval.H4), isNull(), isNull(), eq(1000), eq(false)))
                 .thenReturn(bars(1000));
-        when(backfill.fillGapsInRange("binance", "ETHUSDT", KLineInterval.H4, 0L, 999L * H4)).thenReturn(2);
+        when(backfill.catchUp("binance", "ETHUSDT", KLineInterval.H4, 0L)).thenReturn(2);
 
         assertEquals(2, warmup.warmup(target));
         verify(rest, never()).fetchKLines(any(), any(), any(), any(), anyInt());
     }
 
     @Test
-    void targetBackfillsOneThousandH4BarsWhenNotEnough() {
-        List<KLine> fetched = bars(1000);
+    void targetBackfillsAtLeastOneThousandH4BarsBackWhenNotEnough() {
+        long now = System.currentTimeMillis();
+        List<KLine> recent = List.of(KLine.builder().openTime(now - H4).close(BigDecimal.ONE).build());
         when(store.query(eq("binance"), eq("ETHUSDT"), eq(KLineInterval.H4), isNull(), isNull(), eq(1000), eq(false)))
-                .thenReturn(bars(999));
-        when(rest.fetchKLines("ETHUSDT", KLineInterval.H4, null, null, 1000)).thenReturn(fetched);
-        when(store.saveBatchFillingGapsOnly(fetched)).thenReturn(fetched);
+                .thenReturn(recent);
+        when(backfill.catchUp(eq("binance"), eq("ETHUSDT"), eq(KLineInterval.H4),
+                longThat(from -> from <= now - 1000L * H4))).thenReturn(1000);
 
         assertEquals(1000, warmup.warmup(target));
-        verify(backfill, never()).fillGapsInRange(any(), any(), any(), anyLong(), anyLong());
     }
 
     @Test
@@ -117,15 +118,16 @@ class TargetWarmupAndSubscriptionTest {
         when(strategies.selectList(any())).thenReturn(List.of(target));
         when(store.query(eq("binance"), eq("ETHUSDT"), eq(KLineInterval.H4), isNull(), isNull(), eq(1000), eq(false)))
                 .thenReturn(bars(1000));
-        when(backfill.fillGapsInRange("binance", "ETHUSDT", KLineInterval.H4, 0L, 999L * H4)).thenReturn(2);
+        when(backfill.catchUp("binance", "ETHUSDT", KLineInterval.H4, 0L)).thenReturn(2);
         StrategyStartupRecovery recovery = new StrategyStartupRecovery(strategies, List.of(dataSource), warmup, processor);
 
+        recovery.setWarmupExecutor(Runnable::run);
         recovery.recoverSubscriptions();
 
         InOrder order = inOrder(dataSource, backfill, processor);
         order.verify(dataSource).subscribe("ETHUSDT", KLineInterval.H4);
         verify(dataSource, times(1)).subscribe(any(), any());
-        order.verify(backfill).fillGapsInRange("binance", "ETHUSDT", KLineInterval.H4, 0L, 999L * H4);
+        order.verify(backfill).catchUp("binance", "ETHUSDT", KLineInterval.H4, 0L);
         order.verify(processor).processAllEnabled();
     }
 

@@ -1,5 +1,6 @@
 package com.vertex.service.chain.scorer.impl;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.service.chain.scorer.ScoreDimension;
 import com.vertex.service.chain.scorer.TokenScorer;
 import com.vertex.service.chain.source.NewTokenRawData;
@@ -16,6 +17,7 @@ import org.springframework.stereotype.Component;
  * 流动性锁定         5     locked→5, else 0
  * </pre>
  */
+@ConditionalOnChainEnabled
 @Component
 public class OnChainScorer implements TokenScorer {
 

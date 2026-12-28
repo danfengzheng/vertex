@@ -1,5 +1,6 @@
 package com.vertex.service.chain.controller;
 
+import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.api.chain.IChainTokenService;
 import com.vertex.common.core.page.PageResult;
 import com.vertex.model.dto.chain.ChainTokenQueryDTO;
@@ -18,6 +19,7 @@ import com.vertex.common.core.annotation.RequiresPermission;
  */
 @Tag(name = "链上新币分析")
 @Validated
+@ConditionalOnChainEnabled
 @RestController
 @RequestMapping("/admin/chain/token")
 @RequiredArgsConstructor
