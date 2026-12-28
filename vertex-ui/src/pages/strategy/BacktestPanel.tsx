@@ -299,19 +299,11 @@ export const BacktestPanel = ({
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<BacktestResultVO | null>(null);
-  // 叠加慢腿（合并回测）：不勾选时完全不改变原回测请求和结果
-  const [combineSlow, setCombineSlow] = useState(false);
+  // 叠加慢腿（合并回测）：勾选状态只以表单为准；不勾选时完全不改变原回测请求和结果
+  const combineSlow = Form.useWatch('combineSlow', form);
   const [combinedResult, setCombinedResult] = useState<CombinedBacktestResultVO | null>(null);
   const [alignedRange, setAlignedRange] = useState<{ start: number; end: number } | null>(null);
-  const combineEnabled = canCombine && combineSlow;
-
-  useEffect(() => {
-    if (!visible) {
-      setCombineSlow(false);
-      setCombinedResult(null);
-      setAlignedRange(null);
-    }
-  }, [visible]);
+  const combineEnabled = canCombine && !!combineSlow;
 
   /** 合并回测：走 /admin/backtest/combined，慢腿参数与慢腿单独回测相同，开始/结束时间自动对齐 UTC 4h */
   const handleRunCombined = async (values: Record<string, unknown>) => {
@@ -603,7 +595,6 @@ export const BacktestPanel = ({
         {canCombine && (
           <Form.Item name="combineSlow" valuePropName="checked" initialValue={false}>
             <Checkbox onChange={(e) => {
-              setCombineSlow(e.target.checked);
               if (!e.target.checked) {
                 setCombinedResult(null);
                 setAlignedRange(null);

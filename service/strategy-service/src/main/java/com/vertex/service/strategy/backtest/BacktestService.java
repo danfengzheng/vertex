@@ -18,6 +18,7 @@ import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.vo.strategy.BacktestResultVO;
 import com.vertex.model.vo.strategy.BacktestResultVO.EquityPoint;
 import com.vertex.model.vo.strategy.BacktestResultVO.TradeRecord;
+import com.vertex.service.quote.service.QuoteBackfillService;
 import com.vertex.service.quote.source.rest.BinanceFuturesHistoryClient;
 import com.vertex.service.quote.store.KLineStore;
 import com.vertex.service.strategy.engine.IndicatorCalculationEngine;
@@ -88,6 +89,28 @@ public class BacktestService {
      */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private AiAnalysisService aiAnalysisService;
+
+    /** 读 K 线前补齐缺口和过期未收盘的根；未注册时直接读库 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private QuoteBackfillService backfillService;
+
+    /** 本次加载中有没有改写过库、有没有拉取失败 */
+    private static final class RepairState {
+        boolean changed;
+        boolean failed;
+    }
+
+    private List<KLine> loadBars(Strategy strategy, KLineInterval interval, long from, long to, RepairState state) {
+        if (backfillService == null) {
+            return klineStore.query(strategy.getExchange(), strategy.getSymbol(), interval,
+                    from, to, Integer.MAX_VALUE, true);
+        }
+        QuoteBackfillService.Repaired repaired = backfillService.queryRepairing(
+                strategy.getExchange(), strategy.getSymbol(), interval, from, to);
+        state.changed |= repaired.changed();
+        state.failed |= repaired.fetchFailed();
+        return repaired.bars();
+    }
 
     /**
      * 执行策略回测。
@@ -215,9 +238,9 @@ public class BacktestService {
         // 预取足够的预热K线，确保回测第一根K线就有 required × warmupMultiplier + 10 根历史数据
         long mainPrefetchStart = config.getStartTime() - mainIntervalMillis * (mainRequired * mainWarmup + 10);
 
-        List<KLine> mainKlines = klineStore.query(
-                strategy.getExchange(), strategy.getSymbol(), strategy.getInterval(),
-                mainPrefetchStart, config.getEndTime(), Integer.MAX_VALUE, true);
+        RepairState repair = new RepairState();
+        List<KLine> mainKlines = loadBars(strategy, strategy.getInterval(),
+                mainPrefetchStart, config.getEndTime(), repair);
         allKlinesByInterval.put(strategy.getInterval(), mainKlines);
 
         for (KLineInterval iv : allIntervals) {
@@ -225,9 +248,7 @@ public class BacktestService {
             int req = requiredByInterval.getOrDefault(iv, 50);
             long ivMillis = iv.getMillis();
             long prefetchStart = config.getStartTime() - ivMillis * (req * mainWarmup + 10);
-            List<KLine> ivKlines = klineStore.query(
-                    strategy.getExchange(), strategy.getSymbol(), iv,
-                    prefetchStart, config.getEndTime(), Integer.MAX_VALUE, true);
+            List<KLine> ivKlines = loadBars(strategy, iv, prefetchStart, config.getEndTime(), repair);
             allKlinesByInterval.put(iv, ivKlines);
         }
 
@@ -237,9 +258,7 @@ public class BacktestService {
             int atrReq = 50; // ATR14 × 3 + 缓冲
             long ivMillis = atrIv.getMillis();
             long prefetchStart = config.getStartTime() - ivMillis * (atrReq * mainWarmup + 10);
-            List<KLine> ivKlines = klineStore.query(
-                    strategy.getExchange(), strategy.getSymbol(), atrIv,
-                    prefetchStart, config.getEndTime(), Integer.MAX_VALUE, true);
+            List<KLine> ivKlines = loadBars(strategy, atrIv, prefetchStart, config.getEndTime(), repair);
             allKlinesByInterval.put(atrIv, ivKlines);
             requiredByInterval.put(atrIv, atrReq);
         }
@@ -272,6 +291,13 @@ public class BacktestService {
         result.setPositionRatio(config.getPositionRatio());
         result.setFeeRate(config.getFeeRate());
         result.setSlippageRate(config.getSlippageRate());
+
+        // 补数失败时结果基于不完整的数据，不缓存；补过数据后按新数据重算 key
+        if (repair.failed) {
+            cacheKey = null;
+        } else if (repair.changed && cacheKey != null) {
+            cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config));
+        }
 
         // ── 缓存写入 + 异步 AI 批量分析 ───────────────────────────────
         if (useCache && aiAnalysisStore != null && cacheKey != null) {

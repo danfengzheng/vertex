@@ -14,6 +14,7 @@ import com.vertex.model.vo.strategy.BacktestResultVO.TradeRecord;
 import com.vertex.model.vo.strategy.CombinedBacktestResultVO;
 import com.vertex.model.vo.strategy.TargetBacktestResultVO;
 import com.vertex.model.vo.strategy.TargetBacktestResultVO.RebalanceRecord;
+import com.vertex.service.quote.service.QuoteBackfillService;
 import com.vertex.service.quote.source.rest.BinanceFuturesHistoryClient;
 import com.vertex.service.quote.store.KLineStore;
 import com.vertex.service.strategy.mapper.StrategyMapper;
@@ -26,6 +27,9 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -66,6 +70,28 @@ public class TargetBacktestService {
 
     @Autowired(required = false)
     private BinanceFuturesHistoryClient futuresHistoryClient;
+
+    /** 读 K 线前补齐缺口和过期未收盘的根；未注册时直接读库 */
+    @Autowired(required = false)
+    private QuoteBackfillService backfillService;
+
+    private static final String BACKFILL_ADVICE = "。请到“数据源管理 → 历史补全”补全该时间段后重试";
+    private static final DateTimeFormatter UTC_MINUTE =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").withZone(ZoneOffset.UTC);
+
+    private static String utc(long time) {
+        return UTC_MINUTE.format(Instant.ofEpochMilli(time));
+    }
+
+    private static BizException badData(String message) {
+        return new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA, message + BACKFILL_ADVICE);
+    }
+
+    private List<KLine> loadBars(String exchange, String symbol, KLineInterval interval, long from, long to) {
+        return backfillService == null
+                ? klineStore.query(exchange, symbol, interval, from, to, Integer.MAX_VALUE, true)
+                : backfillService.queryRepairing(exchange, symbol, interval, from, to).bars();
+    }
 
     // ─── 测试可直接调用的参数记录（包内可见） ─────────────────────────────
 
@@ -316,21 +342,20 @@ public class TargetBacktestService {
             throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
                     "回测区间内没有完整的 5m K线");
         }
-        List<KLine> loadedM5 = klineStore.query(exchange, symbol, KLineInterval.M5,
-                startTime - M5_MILLIS, lastCompleteOpen, Integer.MAX_VALUE, true);
+        List<KLine> loadedM5 = loadBars(exchange, symbol, KLineInterval.M5,
+                startTime - M5_MILLIS, lastCompleteOpen);
         if (loadedM5 == null || loadedM5.isEmpty()) {
-            throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA, "未找到 5m K线数据");
+            throw badData("未找到 5m K线数据：" + utc(startTime - M5_MILLIS) + " 至 " + utc(lastCompleteOpen));
         }
         Long firstRawOpen = loadedM5.get(0) == null ? null : loadedM5.get(0).getOpenTime();
         if (firstRawOpen == null || firstRawOpen != startTime - M5_MILLIS) {
-            throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
-                    "回测预热不足：缺少起始时刻前一根 5m K线");
+            throw badData("回测预热不足：缺少起始时刻前一根 5m K线（" + utc(startTime - M5_MILLIS) + "）");
         }
         KLine lastRaw = loadedM5.get(loadedM5.size() - 1);
         Long lastRawOpen = lastRaw == null ? null : lastRaw.getOpenTime();
         if (lastRawOpen == null || lastRawOpen != lastCompleteOpen) {
-            throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
-                    "5m K线未覆盖到结束时间，最后=" + lastRawOpen + "，期望=" + lastCompleteOpen);
+            throw badData("5m K线未覆盖到结束时间，最后一根 " + (lastRawOpen == null ? "无" : utc(lastRawOpen))
+                    + "，应到 " + utc(lastCompleteOpen));
         }
         ValidatedM5 validated = normalizeAndFillM5(loadedM5, exchange, symbol);
         if (validated.filledBars() > 0) {
@@ -347,8 +372,7 @@ public class TargetBacktestService {
         // 4h 现货 K 线：取最近 1000 根窗口 + 回测区间，按精确判据校验预热
         long h4From = Math.max(0L, startTime - (long) ChannelTargetCalculator.WINDOW_SIZE * H4_MILLIS);
         long h4QueryEnd = endTime - 1;
-        List<KLine> rawH4 = klineStore.query(exchange, symbol, KLineInterval.H4,
-                h4From, h4QueryEnd, Integer.MAX_VALUE, true);
+        List<KLine> rawH4 = loadBars(exchange, symbol, KLineInterval.H4, h4From, h4QueryEnd - H4_MILLIS + 1);
         List<KLine> h4Bars = new ArrayList<>();
         if (rawH4 != null) {
             for (KLine k : rawH4) {
@@ -360,8 +384,9 @@ public class TargetBacktestService {
             }
         }
         if (h4Bars.isEmpty()) {
-            throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA, "未找到 4h K线数据");
+            throw badData("未找到 4h K线数据：" + utc(h4From) + " 至 " + utc(endTime));
         }
+        requireCompleteH4(h4Bars);
         ChannelTargetCalculator.SeriesResult series = ChannelTargetCalculator.calculateSeries(h4Bars);
         if (!series.valid()) {
             throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
@@ -376,8 +401,7 @@ public class TargetBacktestService {
             }
         }
         if (startIndex < 0) {
-            throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
-                    "回测预热不足：缺少起始时刻对应收盘的 4h K线");
+            throw badData("回测预热不足：缺少起始时刻对应收盘的 4h K线（" + utc(startBarOpen) + "）");
         }
         int determinedFrom = series.determinedFrom();
         if (determinedFrom < 0 || startIndex < determinedFrom) {
@@ -399,6 +423,21 @@ public class TargetBacktestService {
         return new MarketData(exchange, symbol, startTime, endTime, previousBar, bars,
                 targetsByClose, futures.closes(), futures.funding(), futures.source(),
                 validated.filledBars());
+    }
+
+    /** 计算器的报错只有下标和毫秒时间戳，缺口和未收盘在这里先给出看得懂的提示 */
+    private static void requireCompleteH4(List<KLine> bars) {
+        Long previous = null;
+        for (KLine k : bars) {
+            if (previous != null && k.getOpenTime() - previous > H4_MILLIS) {
+                throw badData("4h K线缺失：" + utc(previous + H4_MILLIS) + " 起缺 "
+                        + ((k.getOpenTime() - previous) / H4_MILLIS - 1) + " 根");
+            }
+            if (Boolean.FALSE.equals(k.getClosed())) {
+                throw badData("4h K线未收盘：" + utc(k.getOpenTime()));
+            }
+            previous = k.getOpenTime();
+        }
     }
 
     /**
@@ -430,9 +469,8 @@ public class TargetBacktestService {
                 }
                 int missing = (int) (diff / M5_MILLIS - 1);
                 if (missing > MAX_GAP_BARS) {
-                    throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
-                            "5m K线缺口过大：openTime=" + openTime + "，缺失 " + missing
-                                    + " 根，最多允许补齐 " + MAX_GAP_BARS + " 根");
+                    throw badData("5m K线缺口过大：" + utc(prevTime + M5_MILLIS) + " 起缺失 " + missing
+                            + " 根，最多允许补齐 " + MAX_GAP_BARS + " 根");
                 }
                 if (missing > 0) {
                     BigDecimal price = prev.getClose();
@@ -468,8 +506,7 @@ public class TargetBacktestService {
         }
         // 历史 K 线 closed 为 null 时按项目约定视为已收盘，只拒绝明确未收盘
         if (Boolean.FALSE.equals(k.getClosed())) {
-            throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,
-                    "5m K线未收盘，openTime=" + k.getOpenTime());
+            throw badData("5m K线未收盘：" + utc(k.getOpenTime()));
         }
         if (k.getOpen() == null || k.getHigh() == null || k.getLow() == null || k.getClose() == null) {
             throw new BizException(GlobalError.BACKTEST_INSUFFICIENT_DATA,

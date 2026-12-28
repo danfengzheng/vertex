@@ -266,6 +266,111 @@ public class QuoteBackfillService {
         }
     }
 
+    // ==================== 读取前修复（回测用） ====================
+
+    /** @param fetchFailed 有坏数据但向交易所拉取失败，返回的数据仍不完整 */
+    public record Repaired(List<KLine> bars, boolean changed, boolean fetchFailed) {}
+
+    /**
+     * 读取 [from, to]（按开盘时间）的 K 线；区间内有缺口或已过收盘时间却仍未收盘的根时，先从交易所重拉覆盖。
+     * 数据完整时不发请求；正在进行中的根不处理。
+     * <p>
+     * 与 {@link #catchUp} 不同：失败时不登记、不重试，不会让实盘策略因此暂缓评估。
+     * 3 天及以上周期开盘时间不按纪元对齐，只处理未收盘的根。
+     */
+    public Repaired queryRepairing(String exchange, String symbol, KLineInterval interval, long from, long to) {
+        List<KLine> bars = klineStore.query(exchange, symbol, interval, from, to, Integer.MAX_VALUE, true);
+        KLineRestClient client = restClients.stream()
+                .filter(c -> exchange.equalsIgnoreCase(c.exchangeCode()))
+                .findFirst()
+                .orElse(null);
+        if (client == null || !supportsCatchUp(exchange)) {
+            return new Repaired(bars, false, false);
+        }
+        List<Long> bad = badOpenTimes(bars, interval, from, to, clock.getAsLong());
+        if (bad.isEmpty()) {
+            return new Repaired(bars, false, false);
+        }
+        long step = interval.getMillis();
+        int written = 0;
+        int requests = 0;
+        boolean failedToFetch = false;
+        long startedAt = clock.getAsLong();
+        try {
+            // 每次从下一根坏数据起取满 1000 根，范围内的坏数据合并在一次请求里
+            long end = bad.get(bad.size() - 1) + step - 1;
+            for (int i = 0; i < bad.size(); ) {
+                throttle();
+                long requestStart = clock.getAsLong();
+                List<KLine> batch = client.fetchKLinesOrThrow(symbol, interval, bad.get(i), end,
+                        BATCH_LIMIT_BINANCE);
+                requests++;
+                written += klineStore.saveBatchFillingGapsOnly(closedOnly(batch, step, requestStart)).size();
+                if (batch.size() < BATCH_LIMIT_BINANCE) {
+                    break; // 交易所在该范围内没有更多数据（如上市之前）
+                }
+                long covered = batch.get(batch.size() - 1).getOpenTime();
+                while (i < bad.size() && bad.get(i) <= covered) {
+                    i++;
+                }
+            }
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (e instanceof KLineFetchException f && f.getRetryAfterMs() > 0) {
+                blockedUntilMs = clock.getAsLong() + f.getRetryAfterMs();
+            }
+            failedToFetch = true;
+            log.warn("[Repair] {} {} {} failed: {}", exchange, symbol, interval.getCode(), e.getMessage());
+        }
+        log.info("[Repair] {} {} {} [{}, {}]: {} missing or unclosed, {} written, {} requests, {} ms",
+                exchange, symbol, interval.getCode(), from, to, bad.size(), written, requests,
+                clock.getAsLong() - startedAt);
+        if (written > 0) {
+            bars = klineStore.query(exchange, symbol, interval, from, to, Integer.MAX_VALUE, true);
+        }
+        return new Repaired(bars, written > 0, failedToFetch);
+    }
+
+    private static List<Long> badOpenTimes(List<KLine> bars, KLineInterval interval, long from, long to, long now) {
+        long step = interval.getMillis();
+        List<Long> bad = new ArrayList<>();
+        if (step >= UNALIGNED_STEP_MS) {
+            for (KLine k : bars) {
+                if (Boolean.FALSE.equals(k.getClosed()) && k.getOpenTime() + step + CLOSE_MARGIN_MS <= now) {
+                    bad.add(k.getOpenTime());
+                }
+            }
+            return bad;
+        }
+        int i = 0;
+        for (long t = Math.floorDiv(from + step - 1, step) * step;
+             t <= to && t + step + CLOSE_MARGIN_MS <= now; t += step) {
+            while (i < bars.size() && bars.get(i).getOpenTime() < t) {
+                i++;
+            }
+            if (i >= bars.size() || bars.get(i).getOpenTime() != t
+                    || Boolean.FALSE.equals(bars.get(i).getClosed())) {
+                bad.add(t);
+            }
+        }
+        return bad;
+    }
+
+    /** 只保留请求发出时已经收盘的根并标记为已收盘 */
+    private static List<KLine> closedOnly(List<KLine> batch, long step, long requestStart) {
+        List<KLine> closed = new ArrayList<>(batch.size());
+        for (KLine k : batch) {
+            long closeTime = k.getCloseTime() != null ? k.getCloseTime() : k.getOpenTime() + step - 1;
+            if (closeTime + CLOSE_MARGIN_MS < requestStart) {
+                k.setClosed(true);
+                closed.add(k);
+            }
+        }
+        return closed;
+    }
+
     private int doCatchUp(String exchange, String symbol, KLineInterval interval, long fromTime) {
         String key = key(exchange, symbol, interval);
         synchronized (keyLocks.computeIfAbsent(key, k -> new Object())) {
@@ -305,15 +410,7 @@ public class QuoteBackfillService {
                     List<KLine> batch = client.fetchKLinesOrThrow(symbol, interval, cursor, chunkEnd,
                             BATCH_LIMIT_BINANCE);
                     requests++;
-                    List<KLine> closed = new ArrayList<>(batch.size());
-                    for (KLine k : batch) {
-                        long closeTime = k.getCloseTime() != null ? k.getCloseTime() : k.getOpenTime() + step - 1;
-                        if (closeTime + CLOSE_MARGIN_MS < requestStart) {
-                            k.setClosed(true);
-                            closed.add(k);
-                        }
-                    }
-                    written += klineStore.saveBatchFillingGapsOnly(closed).size();
+                    written += klineStore.saveBatchFillingGapsOnly(closedOnly(batch, step, requestStart)).size();
                 }
                 failed.remove(key);
                 if (requests > 0) {

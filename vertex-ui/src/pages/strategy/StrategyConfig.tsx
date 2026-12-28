@@ -2211,9 +2211,10 @@ export const StrategyConfig = () => {
         </Form>
       </Modal>
 
-      {/* 回测面板 */}
-      {backtestStrategy && (
+      {/* 回测面板：关闭即卸载、按策略区分实例，表单默认值和结果不会带到下一次 */}
+      {backtestStrategy && backtestVisible && (
         <BacktestPanel
+          key={backtestStrategy.id}
           strategyId={backtestStrategy.id}
           strategyName={backtestStrategy.name}
           defaultPositionRatio={backtestStrategy.positionRatio}

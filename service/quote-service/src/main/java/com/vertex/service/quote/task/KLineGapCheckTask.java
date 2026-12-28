@@ -76,7 +76,11 @@ public class KLineGapCheckTask {
                          long startTime, long endTime, boolean autoBackfill) {
         List<KLine> list = klineStore.query(exchange, symbol, interval, startTime, endTime, MAX_BARS_QUERY, true);
         long step = interval.getMillis();
-        Set<Long> actualOpenTimes = list.stream().map(KLine::getOpenTime).collect(Collectors.toSet());
+        // 已过收盘时间却仍未收盘的根（停机或断线时留下的半根）也按缺口重拉
+        Set<Long> actualOpenTimes = list.stream()
+                .filter(k -> !Boolean.FALSE.equals(k.getClosed()) || k.getOpenTime() + step >= endTime)
+                .map(KLine::getOpenTime)
+                .collect(Collectors.toSet());
 
         long expectedStart = (startTime / step) * step;
         if (expectedStart < startTime) {
