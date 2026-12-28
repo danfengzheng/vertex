@@ -7,6 +7,7 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.vertex.api.strategy.IStrategyService;
 import com.vertex.api.trading.IExchangeAccountService;
 import com.vertex.api.trading.IPositionService;
+import com.vertex.api.trading.ITargetStopService;
 import com.vertex.common.core.context.UserContext;
 import com.vertex.common.core.exception.BizException;
 import com.vertex.common.core.GlobalError;
@@ -28,6 +29,7 @@ import com.vertex.model.entity.trading.PositionMode;
 import com.vertex.model.entity.trading.PositionSizing;
 import com.vertex.model.entity.trading.MarketType;
 import com.vertex.model.entity.trading.TradeMode;
+import com.vertex.model.vo.strategy.StrategyUpdateResultVO;
 import com.vertex.model.vo.strategy.StrategyVO;
 import com.vertex.model.vo.trading.ExchangeAccountVO;
 import com.vertex.service.quote.source.QuoteDataSource;
@@ -40,6 +42,7 @@ import com.vertex.service.strategy.service.StrategyDataWarmupService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
@@ -150,8 +153,12 @@ public class StrategyServiceImpl implements IStrategyService {
         return strategy.getId();
     }
 
+    /** 交易模块提供；改 TARGET 止损比例时同步已有持仓（用字段注入，交易模块缺席时为 null） */
+    @Autowired(required = false)
+    private ITargetStopService targetStopService;
+
     @Override
-    public void update(StrategyUpdateDTO dto) {
+    public StrategyUpdateResultVO update(StrategyUpdateDTO dto) {
         Strategy strategy = strategyMapper.selectById(dto.getId());
         if (strategy == null) {
             throw new BizException(GlobalError.STRATEGY_NOT_FOUND);
@@ -188,6 +195,7 @@ public class StrategyServiceImpl implements IStrategyService {
                 && (dto.getIndicatorConfigs() == null || dto.getIndicatorConfigs().isEmpty())) {
             throw new BizException(GlobalError.PARAM_ERROR.getCode(), "改回 SIGNAL 策略时指标配置不能为空");
         }
+        boolean wasTarget = StrategyType.isTarget(strategy.getStrategyType());
         strategy.setStrategyType(newType);
         if (dto.getDescription() != null) strategy.setDescription(dto.getDescription());
         if (dto.getExchange() != null) strategy.setExchange(dto.getExchange());
@@ -270,7 +278,13 @@ public class StrategyServiceImpl implements IStrategyService {
             validateSignalLiveConsistency(strategy);
         }
 
+        // SIGNAL 的止损比例只对新开仓生效，不动已有持仓
+        if (newType == StrategyType.TARGET && wasTarget && targetStopService != null) {
+            return targetStopService.saveWithStop(strategy.getId(), strategy.getStopLossPct(),
+                    Boolean.TRUE.equals(dto.getConfirmStopTrigger()), () -> strategyMapper.updateById(strategy));
+        }
         strategyMapper.updateById(strategy);
+        return new StrategyUpdateResultVO();
     }
 
     /** 持仓按账户、交易所、交易对查找；持仓期间修改这些字段会让旧仓失去策略管理 */

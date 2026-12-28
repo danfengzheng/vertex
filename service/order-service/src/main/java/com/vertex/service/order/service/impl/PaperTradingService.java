@@ -64,6 +64,25 @@ public class PaperTradingService {
     }
 
     /**
+     * 合约实盘开仓/加仓单在提交前记下当时的现货价，随订单落库。只读本地 K 线，不发网络请求，
+     * 任何失败都不阻塞下单；取不到时留空，止损止盈退回按成交均价计算。
+     */
+    public void recordSpotRefPrice(Order order) {
+        BigDecimal price = null;
+        try {
+            price = getCurrentPrice(order.getExchange(), order.getSymbol());
+        } catch (Exception e) {
+            log.warn("[SpotRef] Price query failed for {}:{}: {}", order.getExchange(), order.getSymbol(), e.getMessage());
+        }
+        if (price == null || price.signum() <= 0) {
+            log.warn("[SpotRef] 取不到 {}:{} 的现货价，本单的止损止盈将按成交均价计算 (strategy={})",
+                    order.getExchange(), order.getSymbol(), order.getStrategyId());
+            return;
+        }
+        order.setSpotRefPrice(price);
+    }
+
+    /**
      * 模拟成交 — 填充订单的成交信息
      *
      * @param order   订单

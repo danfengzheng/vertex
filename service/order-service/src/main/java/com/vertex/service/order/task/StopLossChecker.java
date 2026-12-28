@@ -98,7 +98,7 @@ public class StopLossChecker {
                 if (!isShort) {
                     // LONG：追踪最高价
                     BigDecimal peak = position.getHighestPrice() != null
-                            ? position.getHighestPrice() : position.getEntryPrice();
+                            ? position.getHighestPrice() : position.triggerBasePrice();
                     if (currentPrice.compareTo(peak) > 0) {
                         position.setHighestPrice(currentPrice);
                         peak = currentPrice;
@@ -115,7 +115,7 @@ public class StopLossChecker {
                 } else {
                     // SHORT：追踪最低价
                     BigDecimal trough = position.getLowestPrice() != null
-                            ? position.getLowestPrice() : position.getEntryPrice();
+                            ? position.getLowestPrice() : position.triggerBasePrice();
                     if (currentPrice.compareTo(trough) < 0) {
                         position.setLowestPrice(currentPrice);
                         trough = currentPrice;

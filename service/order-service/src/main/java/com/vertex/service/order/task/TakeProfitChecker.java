@@ -145,7 +145,7 @@ public class TakeProfitChecker {
         int nextStage = currentStage + 1;
         BigDecimal nextPct = pcts.get(currentStage)
                 .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
-        BigDecimal entry = position.getEntryPrice();
+        BigDecimal entry = position.triggerBasePrice();
         BigDecimal trigger = isShort
                 ? entry.multiply(BigDecimal.ONE.subtract(nextPct))
                 : entry.multiply(BigDecimal.ONE.add(nextPct));

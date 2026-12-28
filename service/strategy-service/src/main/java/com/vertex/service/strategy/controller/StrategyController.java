@@ -5,6 +5,7 @@ import com.vertex.common.core.page.PageResult;
 import com.vertex.model.dto.strategy.StrategyCreateDTO;
 import com.vertex.model.dto.strategy.StrategyQueryDTO;
 import com.vertex.model.dto.strategy.StrategyUpdateDTO;
+import com.vertex.model.vo.strategy.StrategyUpdateResultVO;
 import com.vertex.model.vo.strategy.StrategyVO;
 import com.vertex.service.strategy.config.TargetLiveProperties;
 import com.vertex.web.response.Result;
@@ -45,9 +46,8 @@ public class StrategyController {
     @RequiresPermission("strategy:config")
     @PutMapping
     @Operation(summary = "更新策略")
-    public Result<Void> update(@RequestBody @Validated StrategyUpdateDTO dto) {
-        strategyService.update(dto);
-        return Result.success();
+    public Result<StrategyUpdateResultVO> update(@RequestBody @Validated StrategyUpdateDTO dto) {
+        return Result.success(strategyService.update(dto));
     }
 
     @RequiresPermission("strategy:config")

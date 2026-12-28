@@ -65,6 +65,10 @@ public final class LiveHarness implements AutoCloseable {
     /** 通知渠道收到的内容："FILLED:订单号" 或 "阶段:说明" */
     public final List<String> notifications = new CopyOnWriteArrayList<>();
     public volatile BigDecimal maxTradeCapital;
+    /** 本地 K 线里的现货价；null 表示与假币安的合约价相同 */
+    public volatile BigDecimal spotPrice;
+    /** true = 本地没有现货行情 */
+    public volatile boolean spotMissing;
     private boolean slippage;
     public final DataSource dataSource;
     public final JdbcTemplate jdbc;
@@ -153,8 +157,9 @@ public final class LiveHarness implements AutoCloseable {
                 () -> new OkHttpClient.Builder().addInterceptor(fake).build(), d -> d.setPrimary(true));
         c.registerBean(KLineStore.class, () -> {
             KLineStore store = mock(KLineStore.class);
-            when(store.query(any(), any(), any(), any(), any(), anyInt(), anyBoolean())).thenAnswer(inv -> List.of(
-                    KLine.builder().openTime(System.currentTimeMillis()).close(fake.price).build()));
+            when(store.query(any(), any(), any(), any(), any(), anyInt(), anyBoolean())).thenAnswer(inv -> spotMissing
+                    ? List.of() : List.of(KLine.builder().openTime(System.currentTimeMillis())
+                    .close(spotPrice != null ? spotPrice : fake.price).build()));
             return store;
         });
         c.registerBean(AesGcmCryptoService.class, () -> {

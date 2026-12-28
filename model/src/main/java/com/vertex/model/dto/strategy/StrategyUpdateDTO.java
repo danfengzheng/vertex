@@ -56,6 +56,8 @@ public class StrategyUpdateDTO {
     /** 模拟初始资金（PERCENT + PAPER 模式） */
     private BigDecimal initialCapital;
     private BigDecimal stopLossPct;
+    /** TARGET 改止损比例会立即平仓（或取不到现货价）时，用户已确认 */
+    private Boolean confirmStopTrigger;
     private BigDecimal takeProfitPct;
     private BigDecimal feeRate;
 

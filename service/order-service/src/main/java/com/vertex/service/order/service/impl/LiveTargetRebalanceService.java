@@ -192,6 +192,7 @@ public class LiveTargetRebalanceService {
         }
 
         Order order = newOrder(strategy, OrderSide.BUY, quantity, price);
+        paperTradingService.recordSpotRefPrice(order);
         ReentrantLock lock = position == null ? null : locks.apply(position.getId());
         if (lock != null && !lock.tryLock()) {
             return;

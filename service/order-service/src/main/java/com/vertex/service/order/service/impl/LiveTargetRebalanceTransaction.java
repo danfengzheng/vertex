@@ -343,14 +343,11 @@ public class LiveTargetRebalanceTransaction {
     private void updateStop(Strategy strategy, Position position) {
         BigDecimal pct = strategy.getStopLossPct();
         if (pct == null || pct.signum() <= 0) return;
-        BigDecimal ratio = pct.divide(TargetRebalanceTransaction.HUNDRED, 10, RoundingMode.HALF_UP);
-        BigDecimal stop = position.getEntryPrice()
-                .multiply(BigDecimal.ONE.subtract(ratio))
-                .setScale(8, RoundingMode.HALF_UP);
+        BigDecimal stop = TargetRebalanceTransaction.stopPrice(position, pct);
         position.setStopLoss(stop);
         positionManagementService.updateStopLossOnly(position);
-        log.info("[Target] 策略 [{}] 持仓 {} 止损价更新为 {}（均价 {}，止损 {}%）",
-                strategy.getName(), position.getId(), stop, position.getEntryPrice(), pct);
+        log.info("[Target] 策略 [{}] 持仓 {} 止损价更新为 {}（基准价 {}，均价 {}，止损 {}%）",
+                strategy.getName(), position.getId(), stop, position.triggerBasePrice(), position.getEntryPrice(), pct);
     }
 
     private Position openPosition(Strategy strategy) {

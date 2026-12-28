@@ -43,6 +43,20 @@ public class Position extends BaseEntity {
     /** 开仓均价 */
     private BigDecimal entryPrice;
 
+    /**
+     * 现货基准价：开仓时的现货价，加仓按数量加权。只用于计算止损止盈价；
+     * null 表示退回 {@link #entryPrice}。请用 {@link #triggerBasePrice()} 读取。
+     */
+    private BigDecimal spotRefPrice;
+
+    /**
+     * 止损止盈的计算基准价。触发价与现货价比较，所以基准也要用现货价；
+     * 旧持仓、模拟盘、现货账户没有记录时就是开仓均价。真实盈亏一律用 {@link #entryPrice}。
+     */
+    public BigDecimal triggerBasePrice() {
+        return spotRefPrice != null && spotRefPrice.signum() > 0 ? spotRefPrice : entryPrice;
+    }
+
     /** 当前价格 */
     private BigDecimal currentPrice;
 

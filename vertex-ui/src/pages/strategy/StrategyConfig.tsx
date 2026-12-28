@@ -887,6 +887,41 @@ export const StrategyConfig = () => {
     }
   };
 
+  /** 保存 TARGET 编辑；后端要求确认（会立即平仓或取不到价）时弹框，确认后带标志再提交 */
+  const saveTargetUpdate = async (payload: Record<string, unknown>) => {
+    const res = await strategyApi.update(payload as unknown as Parameters<typeof strategyApi.update>[0]);
+    const result = res.data;
+    if (result?.confirmRequired) {
+      const params = { price: String(result.currentPrice), stop: String(result.stopLoss) };
+      Modal.confirm({
+        title: t('text.strategy.stopTriggerConfirmTitle'),
+        content: result.currentPrice == null
+          ? t('text.strategy.stopNoPriceConfirmContent', params)
+          : t('text.strategy.stopTriggerConfirmContent', params),
+        okText: t('common.confirm'),
+        cancelText: t('common.cancel'),
+        okButtonProps: { danger: true },
+        onOk: async () => {
+          try {
+            await saveTargetUpdate({ ...payload, confirmStopTrigger: true });
+          } catch {
+            // 失败原因由请求拦截器提示；不再抛出，让确认框关闭
+          }
+        },
+      });
+      return;
+    }
+    if (!result?.stopUpdated) {
+      message.success(t('message.strategy.updateSuccess'));
+    } else if (result.stopLoss == null) {
+      message.success(t('message.strategy.stopCleared'));
+    } else {
+      message.success(t('message.strategy.stopUpdated', { stop: String(result.stopLoss) }));
+    }
+    setModalVisible(false);
+    loadData();
+  };
+
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields();
@@ -895,12 +930,11 @@ export const StrategyConfig = () => {
       if (values.strategyType === 'TARGET') {
         const payload = buildTargetPayload(values as Record<string, unknown>, editingId);
         if (editingId) {
-          await strategyApi.update(payload as unknown as Parameters<typeof strategyApi.update>[0]);
-          message.success(t('message.strategy.updateSuccess'));
-        } else {
-          await strategyApi.create(payload as unknown as StrategyCreateDTO);
-          message.success(t('message.strategy.createSuccess'));
+          await saveTargetUpdate(payload);
+          return;
         }
+        await strategyApi.create(payload as unknown as StrategyCreateDTO);
+        message.success(t('message.strategy.createSuccess'));
         setModalVisible(false);
         loadData();
         return;
@@ -1278,6 +1312,7 @@ export const StrategyConfig = () => {
                   name="stopLossPct"
                   label={t('text.strategy.stopLossPctLabel')}
                   tooltip={t('text.strategy.stopLossPctTip')}
+                  extra={<div style={{ maxWidth: 220 }}>{t('text.strategy.stopLossApplyHint')}</div>}
                 >
                   <InputNumber min={0} max={50} step={0.5} style={{ width: 150 }} addonAfter="%" placeholder={t('text.trading.disabled')} />
                 </Form.Item>
@@ -1958,6 +1993,7 @@ export const StrategyConfig = () => {
                   name="stopLossPct"
                   label={t('text.trading.stopLoss')}
                   tooltip={t('text.trading.stopLossTip')}
+                  extra={<div style={{ maxWidth: 220 }}>{t('text.strategy.stopLossApplyHint')}</div>}
                 >
                   <InputNumber min={0} max={100} step={0.5} style={{ width: 140 }} addonAfter="%" />
                 </Form.Item>

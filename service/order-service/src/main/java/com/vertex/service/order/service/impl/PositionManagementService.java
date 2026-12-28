@@ -366,7 +366,7 @@ public class PositionManagementService {
             return false;
         }
 
-        BigDecimal entryPrice = position.getEntryPrice();
+        BigDecimal entryPrice = position.triggerBasePrice();
         boolean isShort = position.getSide() == PositionSide.SHORT;
 
         // 止损检查
@@ -605,7 +605,7 @@ public class PositionManagementService {
             default -> nextPct = null; // newStage >= 3 → 无后续档
         }
         if (nextPct == null || nextPct.compareTo(BigDecimal.ZERO) <= 0) return null;
-        BigDecimal entry = position.getEntryPrice();
+        BigDecimal entry = position.triggerBasePrice();
         if (entry == null) return null;
         BigDecimal pct = nextPct.divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
         boolean isShort = position.getSide() == PositionSide.SHORT;
@@ -774,6 +774,7 @@ public class PositionManagementService {
         position.setSide(side);
         position.setQuantity(order.getFilledQuantity());
         position.setEntryPrice(order.getFilledPrice());
+        position.setSpotRefPrice(order.getSpotRefPrice());
         position.setCurrentPrice(order.getFilledPrice());
         position.setUnrealizedPnl(BigDecimal.ZERO);
         // 分阶段止盈基准量：记录开仓时的原始数量，作为各档平仓量分母
@@ -802,6 +803,9 @@ public class PositionManagementService {
         BigDecimal totalCost = existing.getEntryPrice().multiply(existing.getQuantity())
                 .add(order.getFilledPrice().multiply(order.getFilledQuantity()));
         BigDecimal newAvgPrice = totalCost.divide(totalQty, 10, RoundingMode.HALF_UP);
+        // 必须在改均价和数量之前算：旧部分没有基准价时按旧均价参与加权
+        existing.setSpotRefPrice(averageSpotRef(existing, order.getFilledQuantity(),
+                order.getSpotRefPrice(), order.getFilledPrice(), totalQty));
 
         existing.setQuantity(totalQty);
         existing.setEntryPrice(newAvgPrice);
@@ -818,6 +822,7 @@ public class PositionManagementService {
                 .eq(Position::getId, existing.getId())
                 .set(Position::getQuantity,        existing.getQuantity())
                 .set(Position::getEntryPrice,      existing.getEntryPrice())
+                .set(Position::getSpotRefPrice,    existing.getSpotRefPrice())
                 .set(Position::getCurrentPrice,    existing.getCurrentPrice())
                 .set(Position::getUnrealizedPnl,   existing.getUnrealizedPnl())
                 .set(Position::getInitialQuantity, existing.getInitialQuantity())
@@ -828,8 +833,9 @@ public class PositionManagementService {
      * 限价开仓单的后续成交：持仓已触发过止盈或止损已保本 / 移动时，只并入数量和均价，
      * 保留现有止损止盈价和阶段。
      */
-    public void addKeepingStages(Position existing, BigDecimal quantity, BigDecimal price) {
+    public void addKeepingStages(Position existing, BigDecimal quantity, BigDecimal price, BigDecimal spotRefPrice) {
         BigDecimal total = existing.getQuantity().add(quantity);
+        existing.setSpotRefPrice(averageSpotRef(existing, quantity, spotRefPrice, price, total));
         BigDecimal average = existing.getEntryPrice().multiply(existing.getQuantity())
                 .add(price.multiply(quantity))
                 .divide(total, 10, RoundingMode.HALF_UP);
@@ -843,9 +849,30 @@ public class PositionManagementService {
                 .eq(Position::getId, existing.getId())
                 .set(Position::getQuantity, total)
                 .set(Position::getEntryPrice, average)
+                .set(Position::getSpotRefPrice, existing.getSpotRefPrice())
                 .set(Position::getCurrentPrice, price)
                 .set(Position::getUnrealizedPnl, existing.getUnrealizedPnl())
                 .set(Position::getInitialQuantity, existing.getInitialQuantity()));
+    }
+
+    /**
+     * 加仓后的现货基准价，权重与开仓均价相同。两边都没有记录时保持 null（继续等于均价）；
+     * 只有一边没有时，缺的那部分按它自己的成交均价参与加权。调用时 existing 必须还是加仓前的值。
+     */
+    private static BigDecimal averageSpotRef(Position existing, BigDecimal addQuantity, BigDecimal addSpotRef,
+                                             BigDecimal addPrice, BigDecimal totalQuantity) {
+        if (existing.getSpotRefPrice() == null && addSpotRef == null) return null;
+        return existing.triggerBasePrice().multiply(existing.getQuantity())
+                .add((addSpotRef != null ? addSpotRef : addPrice).multiply(addQuantity))
+                .divide(totalQuantity, 10, RoundingMode.HALF_UP);
+    }
+
+    /** 只改仍为 OPEN 的持仓的止损价；stopLoss 为 null 时写 NULL。返回 false 表示持仓已平 */
+    public boolean updateStopLossIfOpen(Long positionId, BigDecimal stopLoss) {
+        return positionMapper.update(null, new LambdaUpdateWrapper<Position>()
+                .eq(Position::getId, positionId)
+                .eq(Position::getStatus, PositionStatus.OPEN)
+                .set(Position::getStopLoss, stopLoss)) == 1;
     }
 
     /** 清掉止盈价（多出的仓位马上全平，不再挂止盈） */

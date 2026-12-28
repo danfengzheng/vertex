@@ -57,6 +57,9 @@ public class Order extends BaseEntity {
     /** 手续费 */
     private BigDecimal fee;
 
+    /** 合约实盘开仓/加仓单提交时的现货价，作为止损止盈基准；null=没有记录（退回成交均价） */
+    private BigDecimal spotRefPrice;
+
     /** 订单状态 */
     private OrderStatus status;
 

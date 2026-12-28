@@ -1,4 +1,4 @@
--- H2 test schema（与 V2/V5/V45/V47/V49 脚本对应的表结构与列默认值）
+-- H2 test schema（与 V2/V5/V45/V47/V49/V50/V51 脚本对应的表结构与列默认值）
 SET MODE MySQL;
 
 CREATE TABLE IF NOT EXISTS trd_exchange_account (
@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS trd_order (
     open_position_id BIGINT DEFAULT NULL,
     close_extra TINYINT(1) NOT NULL DEFAULT 0,
     market_type VARCHAR(10) DEFAULT NULL,
+    spot_ref_price DECIMAL(30,10) DEFAULT NULL,
     create_by BIGINT DEFAULT NULL,
     create_time DATETIME DEFAULT NULL,
     update_by BIGINT DEFAULT NULL,
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS trd_position (
     side VARCHAR(10) NOT NULL,
     quantity DECIMAL(30,10) NOT NULL DEFAULT 0,
     entry_price DECIMAL(30,10) NOT NULL,
+    spot_ref_price DECIMAL(30,10) DEFAULT NULL,
     current_price DECIMAL(30,10) DEFAULT NULL,
     unrealized_pnl DECIMAL(30,10) DEFAULT 0,
     realized_pnl DECIMAL(30,10) DEFAULT 0,

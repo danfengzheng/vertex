@@ -4,6 +4,7 @@ import com.vertex.common.core.page.PageResult;
 import com.vertex.model.dto.strategy.StrategyCreateDTO;
 import com.vertex.model.dto.strategy.StrategyQueryDTO;
 import com.vertex.model.dto.strategy.StrategyUpdateDTO;
+import com.vertex.model.vo.strategy.StrategyUpdateResultVO;
 import com.vertex.model.vo.strategy.StrategyVO;
 
 /**
@@ -13,7 +14,7 @@ public interface IStrategyService {
 
     Long create(StrategyCreateDTO dto);
 
-    void update(StrategyUpdateDTO dto);
+    StrategyUpdateResultVO update(StrategyUpdateDTO dto);
 
     void delete(Long id);
 

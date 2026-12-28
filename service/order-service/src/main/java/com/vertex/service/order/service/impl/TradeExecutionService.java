@@ -35,8 +35,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -118,6 +121,7 @@ public class TradeExecutionService {
     private static final long OPEN_NOT_FOUND_AFTER_MS = 10_000L;
     /** 增量价偏离订单均价超过这个比例视为不合理 */
     private static final BigDecimal MAX_PRICE_DRIFT = new BigDecimal("0.1");
+    private static final long TARGET_LOCK_WAIT_SECONDS = 10;
     /** 须大于 recvWindow（默认 5s）：超过后交易所会拒绝迟到的请求 */
     private static final long CLOSE_RECHECK_DELAY_NANOS = 10_000_000_000L;
 
@@ -128,6 +132,35 @@ public class TradeExecutionService {
     /** 按持仓 ID 取平仓锁。止损、止盈、人工平仓和 TARGET 调仓共用同一把锁。 */
     ReentrantLock positionCloseLock(Long positionId) {
         return positionCloseLocks.computeIfAbsent(positionId, id -> new ReentrantLock(true));
+    }
+
+    /**
+     * 页面改 TARGET 止损用：按与调仓相同的次序拿策略锁、再拿持仓锁后执行 action。
+     * 等不到锁（正在调仓或平仓）时抛异常，什么都不做。
+     */
+    <T> T withTargetLocks(Long strategyId, Supplier<T> action) {
+        List<ReentrantLock> held = new ArrayList<>();
+        try {
+            acquire(getLockForStrategy(strategyId), held);
+            for (Position position : positionManagementService.findOpenPositionsByStrategy(strategyId)) {
+                acquire(positionCloseLock(position.getId()), held);
+            }
+            return action.get();
+        } finally {
+            for (int i = held.size() - 1; i >= 0; i--) held.get(i).unlock();
+        }
+    }
+
+    private static void acquire(ReentrantLock lock, List<ReentrantLock> held) {
+        try {
+            if (lock.tryLock(TARGET_LOCK_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                held.add(lock);
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        throw new BizException(GlobalError.PARAM_ERROR.getCode(), "策略正在调仓或平仓，未保存，请稍后重试");
     }
 
     // ─── TARGET（4h 通道档位）调仓入口 ─────────────────────────────
@@ -456,12 +489,13 @@ public class TradeExecutionService {
                 refreshTargetPositionInLock(position);
                 // 第 2 期遗留：止损线程用加锁前读到的止损价判断。锁内刷新后若止损价已改变，
                 // 且触发价没有碰到新止损价，就不平仓。SIGNAL / 人工平仓（无 stopTriggerPrice）不受影响。
+                // 锁内止损价为 null 表示页面上已关闭止损，同样不平仓。
                 if (triggerPrice != null && oldStop != null
-                        && position.getStopLoss() != null && oldStop.compareTo(position.getStopLoss()) != 0) {
+                        && (position.getStopLoss() == null || oldStop.compareTo(position.getStopLoss()) != 0)) {
                     boolean isShort = position.getSide() == PositionSide.SHORT;
-                    boolean stillTriggered = isShort
+                    boolean stillTriggered = position.getStopLoss() != null && (isShort
                             ? triggerPrice.compareTo(position.getStopLoss()) >= 0
-                            : triggerPrice.compareTo(position.getStopLoss()) <= 0;
+                            : triggerPrice.compareTo(position.getStopLoss()) <= 0);
                     if (!stillTriggered) {
                         log.info("[Close] TARGET position {} stopLoss changed in lock ({} -> {}), trigger {} no longer hits, skip close",
                                 position.getId(), oldStop, position.getStopLoss(), triggerPrice);
@@ -542,6 +576,7 @@ public class TradeExecutionService {
         }
         position.setQuantity(latest.getQuantity());
         position.setEntryPrice(latest.getEntryPrice());
+        position.setSpotRefPrice(latest.getSpotRefPrice());
         position.setRealizedPnl(latest.getRealizedPnl());
         position.setCurrentPrice(latest.getCurrentPrice());
         position.setUnrealizedPnl(latest.getUnrealizedPnl());
@@ -732,7 +767,7 @@ public class TradeExecutionService {
             return;
         }
         // 幂等：若止损已经在保本价（或更高，譬如已进入 TRAILING），不再下移
-        BigDecimal entry = fresh.getEntryPrice();
+        BigDecimal entry = fresh.triggerBasePrice();
         if (entry == null) return;
         if (fresh.getStopLossStage() == StopLossStage.BREAKEVEN
                 || fresh.getStopLossStage() == StopLossStage.TRAILING) {
@@ -743,7 +778,7 @@ public class TradeExecutionService {
         fresh.setStopLoss(entry.setScale(8, RoundingMode.HALF_UP));
         fresh.setStopLossStage(StopLossStage.BREAKEVEN);
         positionManagementService.updateStopLossTakeProfit(fresh);
-        log.info("[Staged TP] Breakeven applied: position={} stage={} stopLoss=entry={}",
+        log.info("[Staged TP] Breakeven applied: position={} stage={} stopLoss=basePrice={}",
                 fresh.getId(), newStage, entry);
     }
 
@@ -778,7 +813,10 @@ public class TradeExecutionService {
 
     private void submitConfirmed(Order order, Strategy strategy) {
         order.setStatus(OrderStatus.SUBMITTED);
-        if (isLiveFutures(order)) order.setClientOrderId(clientOrderId(order));
+        if (isLiveFutures(order)) {
+            order.setClientOrderId(clientOrderId(order));
+            if (!order.isReduceOnly()) paperTradingService.recordSpotRefPrice(order);
+        }
         orderMapper.updateById(order);
         doExecute(order, strategy);
     }
@@ -914,6 +952,7 @@ public class TradeExecutionService {
         if (isLiveFutures(order)) {
             order.setId(IdWorker.getId());
             order.setClientOrderId(clientOrderId(order));
+            if (!order.isReduceOnly()) paperTradingService.recordSpotRefPrice(order);
         }
         orderMapper.insert(order);
     }
@@ -1160,7 +1199,7 @@ public class TradeExecutionService {
                 || existing.getStopLossStage() == StopLossStage.TRAILING);
         if (progressed) {
             positionManagementService.addKeepingStages(existing, increment.getFilledQuantity(),
-                    increment.getFilledPrice());
+                    increment.getFilledPrice(), increment.getSpotRefPrice());
         } else {
             positionManagementService.updatePosition(increment);
             if (strategy != null) setStopLossTakeProfit(increment, strategy);
@@ -1221,6 +1260,7 @@ public class TradeExecutionService {
         fill.setStatus(OrderStatus.FILLED);
         fill.setFilledQuantity(quantity);
         fill.setFilledPrice(price);
+        fill.setSpotRefPrice(order.getSpotRefPrice());
         fill.setFee(BigDecimal.ZERO);
         return fill;
     }
@@ -1983,7 +2023,7 @@ public class TradeExecutionService {
         }
         if (position == null) return;
 
-        BigDecimal entryPrice = position.getEntryPrice();
+        BigDecimal basePrice = position.triggerBasePrice();
         boolean isShort = position.getSide() == PositionSide.SHORT;
 
         // ── 移动ATR止损：四参数联动，优先级最高 ──────────────
@@ -1995,15 +2035,15 @@ public class TradeExecutionService {
             if (atrValue != null && atrValue.compareTo(BigDecimal.ZERO) > 0) {
                 BigDecimal atrOffset = atrValue.multiply(strategy.getInitialStopMultiplier());
                 BigDecimal stopLoss = isShort
-                        ? entryPrice.add(atrOffset)
-                        : entryPrice.subtract(atrOffset);
+                        ? basePrice.add(atrOffset)
+                        : basePrice.subtract(atrOffset);
                 position.setStopLoss(stopLoss.setScale(8, RoundingMode.HALF_UP));
                 position.setStopLossStage(StopLossStage.INITIAL);
                 // 初始化极值追踪字段
-                position.setHighestPrice(entryPrice);
-                position.setLowestPrice(entryPrice);
-                log.info("[Trailing SL] strategy={} side={} entryPrice={} atr={} initialStop={} stopLoss={}",
-                        strategy.getName(), position.getSide(), entryPrice,
+                position.setHighestPrice(basePrice);
+                position.setLowestPrice(basePrice);
+                log.info("[Trailing SL] strategy={} side={} basePrice={} atr={} initialStop={} stopLoss={}",
+                        strategy.getName(), position.getSide(), basePrice,
                         atrValue, strategy.getInitialStopMultiplier(), position.getStopLoss());
             } else {
                 log.warn("[Trailing SL] Cannot compute ATR for {} {}", strategy.getExchange(), strategy.getSymbol());
@@ -2017,22 +2057,22 @@ public class TradeExecutionService {
             if (hasAtrStop && atrValue != null && atrValue.compareTo(BigDecimal.ZERO) > 0) {
                 BigDecimal atrOffset = atrValue.multiply(strategy.getAtrStopMultiplier());
                 BigDecimal stopLoss = isShort
-                        ? entryPrice.add(atrOffset)
-                        : entryPrice.subtract(atrOffset);
+                        ? basePrice.add(atrOffset)
+                        : basePrice.subtract(atrOffset);
                 position.setStopLoss(stopLoss.setScale(8, RoundingMode.HALF_UP));
-                log.info("[ATR Stop] strategy={} side={} entryPrice={} atr={} multiplier={} stopLoss={}",
-                        strategy.getName(), position.getSide(), entryPrice,
+                log.info("[ATR Stop] strategy={} side={} basePrice={} atr={} multiplier={} stopLoss={}",
+                        strategy.getName(), position.getSide(), basePrice,
                         atrValue, strategy.getAtrStopMultiplier(), position.getStopLoss());
             }
 
             if (hasAtrTp && atrValue != null && atrValue.compareTo(BigDecimal.ZERO) > 0) {
                 BigDecimal atrOffset = atrValue.multiply(strategy.getAtrTakeProfitMultiplier());
                 BigDecimal takeProfit = isShort
-                        ? entryPrice.subtract(atrOffset)
-                        : entryPrice.add(atrOffset);
+                        ? basePrice.subtract(atrOffset)
+                        : basePrice.add(atrOffset);
                 position.setTakeProfit(takeProfit.setScale(8, RoundingMode.HALF_UP));
-                log.info("[ATR TP] strategy={} side={} entryPrice={} atr={} multiplier={} takeProfit={}",
-                        strategy.getName(), position.getSide(), entryPrice,
+                log.info("[ATR TP] strategy={} side={} basePrice={} atr={} multiplier={} takeProfit={}",
+                        strategy.getName(), position.getSide(), basePrice,
                         atrValue, strategy.getAtrTakeProfitMultiplier(), position.getTakeProfit());
             }
         }
@@ -2042,11 +2082,11 @@ public class TradeExecutionService {
             BigDecimal pct = strategy.getStopLossPct()
                     .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
             BigDecimal stopLoss = isShort
-                    ? entryPrice.multiply(BigDecimal.ONE.add(pct))
-                    : entryPrice.multiply(BigDecimal.ONE.subtract(pct));
+                    ? basePrice.multiply(BigDecimal.ONE.add(pct))
+                    : basePrice.multiply(BigDecimal.ONE.subtract(pct));
             position.setStopLoss(stopLoss.setScale(8, RoundingMode.HALF_UP));
-            log.info("[Fixed SL] strategy={} side={} entryPrice={} pct={}% stopLoss={}",
-                    strategy.getName(), position.getSide(), entryPrice,
+            log.info("[Fixed SL] strategy={} side={} basePrice={} pct={}% stopLoss={}",
+                    strategy.getName(), position.getSide(), basePrice,
                     strategy.getStopLossPct(), position.getStopLoss());
         }
 
@@ -2055,11 +2095,11 @@ public class TradeExecutionService {
             BigDecimal pct = strategy.getTakeProfitPct()
                     .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
             BigDecimal takeProfit = isShort
-                    ? entryPrice.multiply(BigDecimal.ONE.subtract(pct))
-                    : entryPrice.multiply(BigDecimal.ONE.add(pct));
+                    ? basePrice.multiply(BigDecimal.ONE.subtract(pct))
+                    : basePrice.multiply(BigDecimal.ONE.add(pct));
             position.setTakeProfit(takeProfit.setScale(8, RoundingMode.HALF_UP));
-            log.info("[Fixed TP] strategy={} side={} entryPrice={} pct={}% takeProfit={}",
-                    strategy.getName(), position.getSide(), entryPrice,
+            log.info("[Fixed TP] strategy={} side={} basePrice={} pct={}% takeProfit={}",
+                    strategy.getName(), position.getSide(), basePrice,
                     strategy.getTakeProfitPct(), position.getTakeProfit());
         }
 
@@ -2069,16 +2109,16 @@ public class TradeExecutionService {
             BigDecimal pct1 = strategy.getTakeProfitPct1()
                     .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
             BigDecimal tp1 = isShort
-                    ? entryPrice.multiply(BigDecimal.ONE.subtract(pct1))
-                    : entryPrice.multiply(BigDecimal.ONE.add(pct1));
+                    ? basePrice.multiply(BigDecimal.ONE.subtract(pct1))
+                    : basePrice.multiply(BigDecimal.ONE.add(pct1));
             position.setTakeProfit(tp1.setScale(8, RoundingMode.HALF_UP));
             position.setTakeProfitStage(0);
             if (position.getInitialQuantity() == null
                     || position.getInitialQuantity().compareTo(BigDecimal.ZERO) <= 0) {
                 position.setInitialQuantity(position.getQuantity());
             }
-            log.info("[Staged TP] strategy={} side={} entry={} initialQty={} stage1=({}%,{}%) tp1={}",
-                    strategy.getName(), position.getSide(), entryPrice,
+            log.info("[Staged TP] strategy={} side={} basePrice={} initialQty={} stage1=({}%,{}%) tp1={}",
+                    strategy.getName(), position.getSide(), basePrice,
                     position.getInitialQuantity(),
                     strategy.getTakeProfitPct1(), strategy.getTakeProfitSize1(),
                     position.getTakeProfit());
@@ -2088,8 +2128,8 @@ public class TradeExecutionService {
         // 若 ATR 移动止损已初始化 highestPrice/lowestPrice 则不重复覆盖，否则在此初始化
         if (strategy.getTrailingDropPct() != null
                 && strategy.getTrailingDropPct().compareTo(BigDecimal.ZERO) > 0) {
-            if (position.getHighestPrice() == null) position.setHighestPrice(entryPrice);
-            if (position.getLowestPrice()  == null) position.setLowestPrice(entryPrice);
+            if (position.getHighestPrice() == null) position.setHighestPrice(basePrice);
+            if (position.getLowestPrice()  == null) position.setLowestPrice(basePrice);
         }
 
         positionManagementService.updateStopLossTakeProfit(position);
@@ -2383,7 +2423,7 @@ public class TradeExecutionService {
     private void evaluateBreakeven(Position position, Strategy strategy,
                                    BigDecimal currentPrice, BigDecimal atrValue, boolean isShort) {
         if (strategy.getBreakevenActivationMultiplier() == null) return;
-        BigDecimal entryPrice = position.getEntryPrice();
+        BigDecimal entryPrice = position.triggerBasePrice();
         BigDecimal threshold = atrValue.multiply(strategy.getBreakevenActivationMultiplier());
 
         boolean activated = isShort
@@ -2403,7 +2443,7 @@ public class TradeExecutionService {
     private void evaluateTrailingActivation(Position position, Strategy strategy,
                                             BigDecimal currentPrice, BigDecimal atrValue, boolean isShort) {
         if (strategy.getTrailingActivationMultiplier() == null) return;
-        BigDecimal entryPrice = position.getEntryPrice();
+        BigDecimal entryPrice = position.triggerBasePrice();
         BigDecimal threshold = atrValue.multiply(strategy.getTrailingActivationMultiplier());
 
         boolean activated = isShort
@@ -2648,11 +2688,12 @@ public class TradeExecutionService {
         BigDecimal effectiveSl = position.getStopLoss() != null
                 ? position.getStopLoss()
                 : position.getSuperTrendStopLoss();
-        if (position.getEntryPrice() != null && effectiveSl != null) {
+        BigDecimal basePrice = position.triggerBasePrice();
+        if (basePrice != null && effectiveSl != null) {
             boolean isShort = position.getSide() == PositionSide.SHORT;
             return isShort
-                    ? effectiveSl.compareTo(position.getEntryPrice()) > 0
-                    : effectiveSl.compareTo(position.getEntryPrice()) < 0;
+                    ? effectiveSl.compareTo(basePrice) > 0
+                    : effectiveSl.compareTo(basePrice) < 0;
         }
         return false; // 无法判断时保守处理：不触发熔断
     }

@@ -231,20 +231,25 @@ public class TargetRebalanceTransaction {
         return order;
     }
 
-    /** 加仓后止损 = 新均价 × (1 - 止损比例)；止损比例为空或 0 时不设止损。减仓不调用本方法，止损不变 */
+    /** 加仓后止损 = 新基准价 × (1 - 止损比例)；止损比例为空或 0 时不设止损。减仓不调用本方法，止损不变 */
     private void updateStop(Strategy strategy, Position position) {
         BigDecimal pct = strategy.getStopLossPct();
         if (pct == null || pct.signum() <= 0) {
             return;
         }
-        BigDecimal ratio = pct.divide(HUNDRED, 10, RoundingMode.HALF_UP);
-        BigDecimal stop = position.getEntryPrice()
-                .multiply(BigDecimal.ONE.subtract(ratio))
-                .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
+        BigDecimal stop = stopPrice(position, pct);
         position.setStopLoss(stop);
         positionManagementService.updateStopLossOnly(position);
-        log.info("[Target] 策略 [{}] 持仓 {} 止损价更新为 {}（均价 {}，止损 {}%）",
-                strategy.getName(), position.getId(), stop, position.getEntryPrice(), pct);
+        log.info("[Target] 策略 [{}] 持仓 {} 止损价更新为 {}（基准价 {}，均价 {}，止损 {}%）",
+                strategy.getName(), position.getId(), stop, position.triggerBasePrice(), position.getEntryPrice(), pct);
+    }
+
+    /** TARGET 只做多：止损价 = 触发基准价 × (1 - 止损比例)。调仓和页面改比例共用 */
+    static BigDecimal stopPrice(Position position, BigDecimal pct) {
+        BigDecimal ratio = pct.divide(HUNDRED, 10, RoundingMode.HALF_UP);
+        return position.triggerBasePrice()
+                .multiply(BigDecimal.ONE.subtract(ratio))
+                .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
     }
 
     // ─── 读取与计算 ───────────────────────────────────────────────

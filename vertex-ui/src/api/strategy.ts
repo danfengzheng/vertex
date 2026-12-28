@@ -268,6 +268,14 @@ export interface StrategyCreateDTO {
   moveStopToBreakevenAfterStage?: number;
 }
 
+/** 策略更新结果；confirmRequired 时后端尚未保存 */
+export interface StrategyUpdateResult {
+  confirmRequired: boolean;
+  stopUpdated: boolean;
+  currentPrice: number | string | null;
+  stopLoss: number | string | null;
+}
+
 /** 策略更新参数 */
 export interface StrategyUpdateDTO {
   id: string;
@@ -599,7 +607,7 @@ export const strategyApi = {
   create: (data: StrategyCreateDTO): Promise<ApiResponse<string>> =>
     request.post('/strategy', data),
 
-  update: (data: StrategyUpdateDTO): Promise<ApiResponse<void>> =>
+  update: (data: StrategyUpdateDTO): Promise<ApiResponse<StrategyUpdateResult>> =>
     request.put('/strategy', data),
 
   delete: (id: string): Promise<ApiResponse<void>> =>
