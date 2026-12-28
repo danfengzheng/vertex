@@ -41,7 +41,7 @@ export interface KLineVO {
   closed: boolean;
 }
 
-/** K线查询参数（补全接口 interval 可为 null 表示全部周期） */
+/** K线查询参数 */
 export interface KLineQueryDTO {
   symbol: string;
   exchange: string;
@@ -49,6 +49,15 @@ export interface KLineQueryDTO {
   startTime?: number;
   endTime?: number;
   limit?: number;
+}
+
+/** 历史补全请求：不传 intervals 表示全部周期 */
+export interface BackfillRequestDTO {
+  symbol: string;
+  exchange: string;
+  intervals?: KLineInterval[];
+  startTime?: number;
+  endTime?: number;
 }
 
 /** 订阅请求参数 */
@@ -72,6 +81,9 @@ export interface BackfillProgressVO {
   completedRecords?: number;
   currentInterval?: string;
   errorMessage?: string;
+  lastError?: string;
+  succeededIntervals?: string[];
+  failedIntervals?: string[];
 }
 
 /** 数据源管理 API */
@@ -107,7 +119,7 @@ export const quoteSourceApi = {
   },
 
   /** 历史K线补全（异步，返回 taskId） */
-  backfill: (data: KLineQueryDTO): Promise<ApiResponse<string>> => {
+  backfill: (data: BackfillRequestDTO): Promise<ApiResponse<string>> => {
     return request.post('/quote/source/backfill', data);
   },
 

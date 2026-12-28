@@ -195,6 +195,11 @@
       "preset1y": "Last 1Y",
       "backfillTasks": "Backfill Tasks",
       "backfillRecords": "{{count}} records",
+      "strategyIntervals": "Strategy intervals",
+      "intervalHint": "Choose either All Intervals or specific ones",
+      "backfillSummary": "Failed: {{failed}}; succeeded: {{succeeded}}",
+      "none": "none",
+      "backfillLost": "Task status lost (the server may have restarted). Submit again to fill what is missing.",
       "noSubscriptions": "No active subscriptions"
     },
     "farb": {
@@ -908,6 +913,7 @@
       "backfillSubmitted": "Backfill task submitted for {{symbol}}",
       "backfillDone": "{{symbol}} backfill done, {{count}} records",
       "backfillError": "{{symbol}} backfill failed: {{error}}",
+      "backfillLost": "Lost track of the backfill task for {{symbol}}",
       "noData": "No data"
     },
     "trading": {

@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -53,12 +54,28 @@ public class QuoteBackfillService {
      */
     public int fillGapsInRange(String exchange, String symbol, KLineInterval interval,
                                long startTime, long endTime) {
+        return fillGaps(exchange, symbol, interval, startTime, endTime, false, n -> { });
+    }
+
+    /**
+     * 与 {@link #fillGapsInRange} 的缺口和写入规则相同，但请求失败时抛异常而不是当作没有数据。
+     * 供手动补全接口使用。
+     *
+     * @param written 每写完一批回调一次条数，失败时调用方仍能知道已写入多少
+     */
+    public void fillGapsInRangeOrThrow(String exchange, String symbol, KLineInterval interval,
+                                       long startTime, long endTime, IntConsumer written) {
+        fillGaps(exchange, symbol, interval, startTime, endTime, true, written);
+    }
+
+    private int fillGaps(String exchange, String symbol, KLineInterval interval,
+                         long startTime, long endTime, boolean failOnError, IntConsumer written) {
         List<KLine> existing = klineStore.query(
                 exchange, symbol, interval,
                 startTime, endTime, Integer.MAX_VALUE, true);
 
         if (existing.isEmpty()) {
-            return fillRange(exchange, symbol, interval, startTime, endTime);
+            return fill(exchange, symbol, interval, startTime, endTime, failOnError, written);
         }
 
         long step = interval.getMillis();
@@ -94,7 +111,7 @@ public class QuoteBackfillService {
 
         int total = 0;
         for (long[] r : ranges) {
-            total += fillRange(exchange, symbol, interval, r[0], r[1]);
+            total += fill(exchange, symbol, interval, r[0], r[1], failOnError, written);
         }
         if (total > 0) {
             log.info("[Backfill] fillGapsInRange {} {} {} [{}, {}]: {} bars written (gaps + unclosed refreshed)",
@@ -110,6 +127,11 @@ public class QuoteBackfillService {
      */
     public int fillRange(String exchange, String symbol, KLineInterval interval,
                          long startTime, long endTime) {
+        return fill(exchange, symbol, interval, startTime, endTime, false, n -> { });
+    }
+
+    private int fill(String exchange, String symbol, KLineInterval interval,
+                     long startTime, long endTime, boolean failOnError, IntConsumer written) {
         KLineRestClient client = restClients.stream()
                 .filter(c -> exchange.equalsIgnoreCase(c.exchangeCode()))
                 .findFirst()
@@ -125,9 +147,13 @@ public class QuoteBackfillService {
         int totalCount = 0;
         while (cursor <= endTime) {
             long windowEnd = Math.min(cursor + windowMillis - 1, endTime);
-            List<KLine> batch = client.fetchKLines(symbol, interval, cursor, windowEnd, batchLimit);
+            List<KLine> batch = failOnError
+                    ? client.fetchKLinesOrThrow(symbol, interval, cursor, windowEnd, batchLimit)
+                    : client.fetchKLines(symbol, interval, cursor, windowEnd, batchLimit);
             if (!batch.isEmpty()) {
-                totalCount += klineService.saveBatchFillingGapsOnly(batch);
+                int saved = klineService.saveBatchFillingGapsOnly(batch);
+                written.accept(saved);
+                totalCount += saved;
                 long lastClose = batch.get(batch.size() - 1).getCloseTime();
                 cursor = lastClose + 1;
             } else {

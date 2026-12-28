@@ -13,6 +13,7 @@ import {
   LoadingOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
+  ExclamationCircleOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import {
@@ -20,7 +21,7 @@ import {
   DataSourceStatusVO,
   SubscribeRequestDTO,
   SubscriptionItem,
-  KLineQueryDTO,
+  BackfillRequestDTO,
   KLineInterval,
   KLINE_INTERVAL_LABELS,
   BackfillProgressVO,
@@ -30,6 +31,18 @@ const INTERVAL_OPTIONS = Object.entries(KLINE_INTERVAL_LABELS).map(([value, labe
   value,
   label,
 }));
+
+const ALL_INTERVALS = 'ALL';
+const STRATEGY_INTERVALS: KLineInterval[] = ['M5', 'M15', 'M30', 'H1', 'H4'];
+const INTERVAL_ORDER = INTERVAL_OPTIONS.map((o) => o.value);
+
+/** “全部周期”与具体周期互斥：后选的一方替换另一方；具体周期按从短到长排列 */
+const normalizeIntervals = (selected: string[]) =>
+  selected[selected.length - 1] === ALL_INTERVALS
+    ? [ALL_INTERVALS]
+    : selected
+        .filter((v) => v !== ALL_INTERVALS)
+        .sort((a, b) => INTERVAL_ORDER.indexOf(a) - INTERVAL_ORDER.indexOf(b));
 
 /** 补全任务信息 */
 interface BackfillTask {
@@ -65,7 +78,6 @@ export const DataSourceManagement = () => {
 
   // 补全任务进度追踪
   const [backfillTasks, setBackfillTasks] = useState<BackfillTask[]>([]);
-  const pollingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadStatus = async () => {
     setLoading(true);
@@ -81,74 +93,69 @@ export const DataSourceManagement = () => {
     }
   };
 
-  // 轮询进度
-  const pollProgress = useCallback(async () => {
-    setBackfillTasks((prevTasks) => {
-      const runningTasks = prevTasks.filter(
-        (task) => task.progress.status === 'running'
+  /** 正在请求进度的任务，避免同一任务的请求重叠 */
+  const inFlightRef = useRef(new Set<string>());
+  /** 已弹过结束提示的任务 */
+  const notifiedRef = useRef(new Set<string>());
+
+  const pollTask = useCallback(async (taskId: string, symbol: string) => {
+    if (inFlightRef.current.has(taskId) || notifiedRef.current.has(taskId)) return;
+    inFlightRef.current.add(taskId);
+    try {
+      const response = await quoteSourceApi.backfillProgress(taskId);
+      if (response.code !== 200) return;
+      const data = response.data;
+
+      // 只更新进行中的任务；not_found 保留最后一次看到的进度
+      setBackfillTasks((current) =>
+        current.map((task) =>
+          task.taskId === taskId && task.progress.status === 'running'
+            ? {
+                ...task,
+                progress: data.status === 'not_found' ? { ...task.progress, status: data.status } : data,
+              }
+            : task
+        )
       );
 
-      if (runningTasks.length === 0) return prevTasks;
-
-      // 异步更新每个运行中的任务
-      runningTasks.forEach(async (task) => {
-        try {
-          const response = await quoteSourceApi.backfillProgress(task.taskId);
-          if (response.code === 200) {
-            setBackfillTasks((current) =>
-              current.map((t) =>
-                t.taskId === task.taskId
-                  ? { ...t, progress: response.data }
-                  : t
-              )
-            );
-
-            // 任务完成/失败时提示
-            if (response.data.status === 'done') {
-              message.success(
-                t('message.quote.backfillDone', {
-                  symbol: task.symbol,
-                  count: response.data.completedRecords ?? 0,
+      if (data.status === 'running') return;
+      notifiedRef.current.add(taskId);
+      if (data.status === 'done') {
+        message.success(
+          t('message.quote.backfillDone', { symbol, count: data.completedRecords ?? 0 })
+        );
+      } else if (data.status === 'error') {
+        message.error(
+          t('message.quote.backfillError', {
+            symbol,
+            error: data.failedIntervals?.length
+              ? t('text.quote.backfillSummary', {
+                  failed: data.failedIntervals.join(', '),
+                  succeeded: data.succeededIntervals?.join(', ') || t('text.quote.none'),
                 })
-              );
-            } else if (response.data.status === 'error') {
-              message.error(
-                t('message.quote.backfillError', {
-                  symbol: task.symbol,
-                  error: response.data.errorMessage ?? '',
-                })
-              );
-            }
-          }
-        } catch {
-          // 网络错误静默处理，下次轮询重试
-        }
-      });
-
-      return prevTasks;
-    });
+              : data.errorMessage ?? '',
+          })
+        );
+      } else {
+        message.warning(t('message.quote.backfillLost', { symbol }));
+      }
+    } catch {
+      // 网络错误静默处理，下次轮询重试
+    } finally {
+      inFlightRef.current.delete(taskId);
+    }
   }, [t]);
 
-  // 启动/停止轮询
+  // 有进行中的任务时轮询
   useEffect(() => {
-    const hasRunning = backfillTasks.some(
-      (task) => task.progress.status === 'running'
+    const running = backfillTasks.filter((task) => task.progress.status === 'running');
+    if (running.length === 0) return;
+    const timer = setInterval(
+      () => running.forEach((task) => pollTask(task.taskId, task.symbol)),
+      2000
     );
-
-    if (hasRunning && !pollingTimerRef.current) {
-      pollingTimerRef.current = setInterval(pollProgress, 2000);
-    } else if (!hasRunning && pollingTimerRef.current) {
-      clearInterval(pollingTimerRef.current);
-      pollingTimerRef.current = null;
-    }
-
-    return () => {
-      if (pollingTimerRef.current) {
-        clearInterval(pollingTimerRef.current);
-        pollingTimerRef.current = null;
-      }
-    };
-  }, [backfillTasks, pollProgress]);
+    return () => clearInterval(timer);
+  }, [backfillTasks, pollTask]);
 
   useEffect(() => {
     loadStatus();
@@ -256,10 +263,10 @@ export const DataSourceManagement = () => {
     try {
       const values = await backfillForm.validateFields();
       const timeRange: [Dayjs, Dayjs] | undefined = values.timeRange;
-      const data: KLineQueryDTO = {
+      const data: BackfillRequestDTO = {
         exchange: backfillExchange,
         symbol: values.symbol,
-        interval: values.interval === 'ALL' ? null : values.interval,
+        intervals: values.intervals.includes(ALL_INTERVALS) ? undefined : values.intervals,
         startTime: timeRange ? timeRange[0].valueOf() : undefined,
         endTime: timeRange ? timeRange[1].valueOf() : undefined,
       };
@@ -309,6 +316,10 @@ export const DataSourceManagement = () => {
     });
   };
 
+  const selectStrategyIntervals = () => {
+    backfillForm.setFields([{ name: 'intervals', value: STRATEGY_INTERVALS, errors: [] }]);
+  };
+
   /** 渲染任务状态图标 */
   const renderTaskStatusIcon = (status: string) => {
     switch (status) {
@@ -318,6 +329,8 @@ export const DataSourceManagement = () => {
         return <CheckCircleOutlined style={{ color: '#52c41a' }} />;
       case 'error':
         return <CloseCircleOutlined style={{ color: '#ff4d4f' }} />;
+      case 'not_found':
+        return <ExclamationCircleOutlined style={{ color: '#faad14' }} />;
       default:
         return null;
     }
@@ -437,7 +450,7 @@ export const DataSourceManagement = () => {
                       ((progress.completedIntervals ?? 0) / progress.totalIntervals) * 100
                     )
                   : 0;
-              const isFinished = progress.status === 'done' || progress.status === 'error';
+              const isFinished = progress.status !== 'running';
 
               return (
                 <div key={task.taskId}>
@@ -482,6 +495,8 @@ export const DataSourceManagement = () => {
                         ? 'exception'
                         : progress.status === 'done'
                         ? 'success'
+                        : progress.status === 'not_found'
+                        ? 'normal'
                         : 'active'
                     }
                     format={() =>
@@ -489,9 +504,25 @@ export const DataSourceManagement = () => {
                     }
                     size="small"
                   />
+                  {progress.status === 'not_found' && (
+                    <Alert
+                      message={t('text.quote.backfillLost')}
+                      type="warning"
+                      showIcon
+                      style={{ marginTop: 4 }}
+                    />
+                  )}
                   {progress.status === 'error' && progress.errorMessage && (
                     <Alert
-                      message={progress.errorMessage}
+                      message={
+                        progress.failedIntervals?.length
+                          ? t('text.quote.backfillSummary', {
+                              failed: progress.failedIntervals.join(', '),
+                              succeeded: progress.succeededIntervals?.join(', ') || t('text.quote.none'),
+                            })
+                          : progress.errorMessage
+                      }
+                      description={progress.lastError}
                       type="error"
                       showIcon
                       style={{ marginTop: 4 }}
@@ -617,18 +648,28 @@ export const DataSourceManagement = () => {
           >
             <Input placeholder={t('placeholder.quote.symbol')} />
           </Form.Item>
-          <Form.Item
-            name="interval"
-            label={t('text.quote.interval')}
-            rules={[{ required: true, message: t('placeholder.quote.interval') }]}
-          >
-            <Select
-              placeholder={t('placeholder.quote.interval')}
-              options={[
-                { value: 'ALL', label: t('text.quote.intervalAll') },
-                ...INTERVAL_OPTIONS,
-              ]}
-            />
+          <Form.Item label={t('text.quote.interval')} required extra={t('text.quote.intervalHint')}>
+            <Button size="small" style={{ marginBottom: 8 }} onClick={selectStrategyIntervals}>
+              {t('text.quote.strategyIntervals')}
+            </Button>
+            <Form.Item
+              name="intervals"
+              noStyle
+              getValueFromEvent={normalizeIntervals}
+              rules={[{ required: true, message: t('placeholder.quote.interval') }]}
+            >
+              <Select
+                mode="multiple"
+                maxTagCount="responsive"
+                optionFilterProp="label"
+                style={{ width: '100%' }}
+                placeholder={t('placeholder.quote.interval')}
+                options={[
+                  { value: ALL_INTERVALS, label: t('text.quote.intervalAll') },
+                  ...INTERVAL_OPTIONS,
+                ]}
+              />
+            </Form.Item>
           </Form.Item>
           <Form.Item label={t('text.quote.timeRange')}>
             <Space style={{ marginBottom: 8 }} wrap>

@@ -195,6 +195,11 @@
       "preset1y": "最近1年",
       "backfillTasks": "补全任务",
       "backfillRecords": "已补全 {{count}} 条",
+      "strategyIntervals": "策略常用周期",
+      "intervalHint": "“全部周期”与单独选择的周期二选一",
+      "backfillSummary": "失败周期: {{failed}}；成功周期: {{succeeded}}",
+      "none": "无",
+      "backfillLost": "任务状态已丢失（服务可能已重启），可重新提交补全缺失部分",
       "noSubscriptions": "当前没有活跃的订阅"
     },
     "farb": {
@@ -907,6 +912,7 @@
       "backfillSubmitted": "{{symbol}} 补全任务已提交",
       "backfillDone": "{{symbol}} 补全完成，共 {{count}} 条",
       "backfillError": "{{symbol}} 补全失败: {{error}}",
+      "backfillLost": "{{symbol}} 补全任务状态已丢失",
       "noData": "暂无数据"
     },
     "trading": {

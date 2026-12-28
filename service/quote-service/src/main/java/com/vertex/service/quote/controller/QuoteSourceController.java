@@ -3,7 +3,7 @@ package com.vertex.service.quote.controller;
 import com.vertex.api.quote.IKLineService;
 import com.vertex.common.core.GlobalError;
 import com.vertex.common.core.exception.BizException;
-import com.vertex.model.dto.quote.KLineQueryDTO;
+import com.vertex.model.dto.quote.BackfillRequestDTO;
 import com.vertex.model.dto.quote.SubscribeRequestDTO;
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
@@ -21,12 +21,17 @@ import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Arrays;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.IntConsumer;
+import java.util.function.LongSupplier;
 import com.vertex.common.core.annotation.RequiresPermission;
 
 /**
@@ -47,6 +52,12 @@ public class QuoteSourceController {
     private final List<KLineRestClient> restClients;
     private final IKLineService klineService;
     private final QuoteBackfillService quoteBackfillService;
+
+    /** 已结束任务的进度保留时间，过期后在下次提交或查询时清理 */
+    static final long FINISHED_RETENTION_MS = 30 * 60_000L;
+
+    /** 测试中替换 */
+    LongSupplier clock = System::currentTimeMillis;
 
     /** 异步补全任务线程池 */
     private final ExecutorService backfillExecutor = Executors.newFixedThreadPool(2);
@@ -118,37 +129,18 @@ public class QuoteSourceController {
     @RequiresPermission("quote:source")
     @Operation(summary = "提交历史K线补全任务（异步）")
     @PostMapping("/backfill")
-    public Result<String> backfill(@RequestBody @Validated KLineQueryDTO query) {
+    public Result<String> backfill(@RequestBody @Validated BackfillRequestDTO request) {
         // 校验交易所 REST 客户端存在
-        findRestClient(query.getExchange());
+        findRestClient(request.getExchange());
+        List<KLineInterval> intervals = resolveIntervals(request);
 
         String taskId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
 
-        List<KLineInterval> intervals = query.getInterval() != null
-                ? List.of(query.getInterval())
-                : Arrays.asList(KLineInterval.values());
-
+        purgeFinishedTasks();
         BackfillProgress progress = new BackfillProgress(intervals.size());
         progressMap.put(taskId, progress);
 
-        backfillExecutor.submit(() -> {
-            try {
-                KLineRestClient client = findRestClient(query.getExchange());
-                for (KLineInterval interval : intervals) {
-                    progress.currentInterval = interval.getCode();
-                    int count = backfillSingleInterval(client, query, interval);
-                    progress.completedRecords += count;
-                    progress.completedIntervals++;
-                    log.info("[Backfill] task={} {}:{} {} -> {} records",
-                            taskId, query.getExchange(), query.getSymbol(), interval.getCode(), count);
-                }
-                progress.status = "done";
-            } catch (Exception e) {
-                log.error("[Backfill] task={} failed", taskId, e);
-                progress.status = "error";
-                progress.errorMessage = e.getMessage();
-            }
-        });
+        backfillExecutor.submit(() -> runBackfill(taskId, request, intervals, progress));
 
         return Result.success(taskId);
     }
@@ -157,24 +149,27 @@ public class QuoteSourceController {
     @Operation(summary = "查询补全任务进度")
     @GetMapping("/backfill/progress")
     public Result<Map<String, Object>> backfillProgress(@RequestParam String taskId) {
+        purgeFinishedTasks();
         BackfillProgress progress = progressMap.get(taskId);
         if (progress == null) {
             return Result.success(Map.of("status", "not_found"));
         }
 
-        Map<String, Object> result = new ConcurrentHashMap<>();
-        result.put("status", progress.status);
+        // 先读状态：终态是最后写入的，读到终态时其余字段一定已是最终值
+        String status = progress.status;
+        Map<String, Object> result = new HashMap<>();
+        result.put("status", status);
         result.put("totalIntervals", progress.totalIntervals);
         result.put("completedIntervals", progress.completedIntervals);
         result.put("completedRecords", progress.completedRecords);
         result.put("currentInterval", progress.currentInterval != null ? progress.currentInterval : "");
+        result.put("succeededIntervals", List.copyOf(progress.succeeded));
+        result.put("failedIntervals", List.copyOf(progress.failed));
         if (progress.errorMessage != null) {
             result.put("errorMessage", progress.errorMessage);
         }
-
-        // 任务完成后清理
-        if ("done".equals(progress.status) || "error".equals(progress.status)) {
-            progressMap.remove(taskId);
+        if (progress.lastError != null) {
+            result.put("lastError", progress.lastError);
         }
 
         return Result.success(result);
@@ -182,27 +177,95 @@ public class QuoteSourceController {
 
     // ==================== 补全逻辑 ====================
 
+    /** 按周期逐个补全；某个周期失败后继续其余周期，有失败则任务整体记为 error。 */
+    private void runBackfill(String taskId, BackfillRequestDTO request,
+                             List<KLineInterval> intervals, BackfillProgress progress) {
+        String status = "error";
+        try {
+            KLineRestClient client = findRestClient(request.getExchange());
+            for (KLineInterval interval : intervals) {
+                progress.currentInterval = interval.getCode();
+                int before = progress.completedRecords;
+                try {
+                    backfillSingleInterval(client, request, interval,
+                            count -> progress.completedRecords += count);
+                    progress.succeeded.add(interval.getCode());
+                    log.info("[Backfill] task={} {}:{} {} -> {} records",
+                            taskId, request.getExchange(), request.getSymbol(), interval.getCode(),
+                            progress.completedRecords - before);
+                } catch (Exception e) {
+                    log.error("[Backfill] task={} {}:{} {} failed", taskId,
+                            request.getExchange(), request.getSymbol(), interval.getCode(), e);
+                    progress.failed.add(interval.getCode());
+                    progress.lastError = e.getMessage();
+                }
+                progress.completedIntervals++;
+            }
+            if (progress.failed.isEmpty()) {
+                status = "done";
+            } else {
+                progress.errorMessage = "失败周期: " + String.join(", ", progress.failed)
+                        + "；成功周期: " + (progress.succeeded.isEmpty() ? "无" : String.join(", ", progress.succeeded))
+                        + "；最后一个错误: " + progress.lastError;
+            }
+        } catch (Throwable e) {
+            log.error("[Backfill] task={} failed", taskId, e);
+            progress.errorMessage = e.getMessage();
+        } finally {
+            progress.finishedAt = clock.getAsLong();
+            progress.status = status;
+        }
+    }
+
     /**
      * 单个周期补全：无时间范围时单次拉取最近 N 条；有范围时按缺口（首/中/尾）逐段回填。
+     * 请求失败时抛异常。
      */
-    private int backfillSingleInterval(KLineRestClient client, KLineQueryDTO query, KLineInterval interval) {
-        int batchLimit = "okx".equalsIgnoreCase(query.getExchange()) ? 300 : 1000;
+    private void backfillSingleInterval(KLineRestClient client, BackfillRequestDTO request,
+                                        KLineInterval interval, IntConsumer written) {
+        int batchLimit = "okx".equalsIgnoreCase(request.getExchange()) ? 300 : 1000;
 
-        if (query.getStartTime() == null || query.getEndTime() == null) {
-            int limit = query.getLimit() != null ? query.getLimit() : 500;
-            List<KLine> klines = client.fetchKLines(
-                    query.getSymbol(), interval,
-                    query.getStartTime(), query.getEndTime(),
+        if (request.getStartTime() == null || request.getEndTime() == null) {
+            int limit = request.getLimit() != null ? request.getLimit() : 500;
+            List<KLine> klines = client.fetchKLinesOrThrow(
+                    request.getSymbol(), interval,
+                    request.getStartTime(), request.getEndTime(),
                     Math.min(limit, batchLimit));
-            if (klines.isEmpty()) {
-                return 0;
+            if (!klines.isEmpty()) {
+                written.accept(klineService.saveBatchFillingGapsOnly(klines));
             }
-            return klineService.saveBatchFillingGapsOnly(klines);
+            return;
         }
 
-        return quoteBackfillService.fillGapsInRange(
-                query.getExchange(), query.getSymbol(), interval,
-                query.getStartTime(), query.getEndTime());
+        quoteBackfillService.fillGapsInRangeOrThrow(
+                request.getExchange(), request.getSymbol(), interval,
+                request.getStartTime(), request.getEndTime(), written);
+    }
+
+    /** 去重并按周期从短到长排列 */
+    private static List<KLineInterval> resolveIntervals(BackfillRequestDTO request) {
+        List<String> names = request.getIntervals();
+        if (names == null || names.isEmpty()) {
+            if (request.getInterval() == null) {
+                return Arrays.asList(KLineInterval.values());
+            }
+            names = List.of(request.getInterval());
+        }
+        EnumSet<KLineInterval> intervals = EnumSet.noneOf(KLineInterval.class);
+        for (String name : names) {
+            intervals.add(Arrays.stream(KLineInterval.values())
+                    .filter(i -> i.name().equals(name))
+                    .findFirst()
+                    .orElseThrow(() -> new BizException(GlobalError.PARAM_ERROR,
+                            "不支持的 K 线周期: " + name + "，可选值: " + Arrays.toString(KLineInterval.values()))));
+        }
+        // EnumSet 按枚举声明顺序迭代，即从短到长
+        return List.copyOf(intervals);
+    }
+
+    private void purgeFinishedTasks() {
+        long expiredBefore = clock.getAsLong() - FINISHED_RETENTION_MS;
+        progressMap.values().removeIf(p -> !"running".equals(p.status) && p.finishedAt < expiredBefore);
     }
 
     // ==================== 辅助方法 ====================
@@ -222,15 +285,19 @@ public class QuoteSourceController {
     }
 
     /**
-     * 补全任务进度
+     * 补全任务进度。只由执行它的那个线程写入。
      */
     private static class BackfillProgress {
         volatile String status = "running";
-        volatile int totalIntervals;
+        final int totalIntervals;
         volatile int completedIntervals = 0;
         volatile int completedRecords = 0;
         volatile String currentInterval;
         volatile String errorMessage;
+        volatile String lastError;
+        volatile long finishedAt;
+        final List<String> succeeded = new CopyOnWriteArrayList<>();
+        final List<String> failed = new CopyOnWriteArrayList<>();
 
         BackfillProgress(int totalIntervals) {
             this.totalIntervals = totalIntervals;

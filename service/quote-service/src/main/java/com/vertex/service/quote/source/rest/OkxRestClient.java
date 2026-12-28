@@ -1,5 +1,7 @@
 package com.vertex.service.quote.source.rest;
 
+import com.alibaba.fastjson2.JSON;
+import com.alibaba.fastjson2.JSONObject;
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.service.quote.converter.KLineConverter;
@@ -42,26 +44,39 @@ public class OkxRestClient implements KLineRestClient {
     public List<KLine> fetchKLines(String symbol, KLineInterval interval,
                                    Long startTime, Long endTime, int limit) {
         try {
-            String url = buildUrl(symbol, interval, startTime, endTime, limit);
-            Request request = new Request.Builder().url(url).get().build();
-
-            try (Response response = httpClient.newCall(request).execute()) {
-                if (!response.isSuccessful()) {
-                    log.error("[OKX REST] Request failed, code: {}, url: {}", response.code(), url);
-                    return Collections.emptyList();
-                }
-
-                ResponseBody body = response.body();
-                if (body == null) {
-                    return Collections.emptyList();
-                }
-
-                String rawData = body.string();
-                return klineConverter.convertBatch(symbol, interval, rawData);
-            }
+            return fetchKLinesOrThrow(symbol, interval, startTime, endTime, limit);
         } catch (Exception e) {
-            log.error("[OKX REST] Failed to fetch KLines for {}:{}", symbol, interval.getCode(), e);
+            log.error("[OKX REST] Failed to fetch KLines for {}:{}: {}",
+                    symbol, interval.getCode(), e.getMessage());
             return Collections.emptyList();
+        }
+    }
+
+    @Override
+    public List<KLine> fetchKLinesOrThrow(String symbol, KLineInterval interval,
+                                          Long startTime, Long endTime, int limit) {
+        String url = buildUrl(symbol, interval, startTime, endTime, limit);
+        Request request = new Request.Builder().url(url).get().build();
+        try (Response response = httpClient.newCall(request).execute()) {
+            if (!response.isSuccessful()) {
+                throw new KLineFetchException("HTTP " + response.code() + " " + url, 0);
+            }
+            ResponseBody body = response.body();
+            if (body == null) {
+                throw new KLineFetchException("empty response " + url, 0);
+            }
+            String rawData = body.string();
+            // OKX 的业务错误是 HTTP 200 + code != "0"
+            JSONObject json = JSON.parseObject(rawData);
+            if (!"0".equals(json.getString("code"))) {
+                throw new KLineFetchException("OKX code " + json.getString("code")
+                        + " " + json.getString("msg") + " " + url, 0);
+            }
+            return klineConverter.convertBatch(symbol, interval, rawData);
+        } catch (KLineFetchException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new KLineFetchException(e.getClass().getSimpleName() + ": " + e.getMessage(), 0, e);
         }
     }
 
