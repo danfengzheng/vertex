@@ -32,7 +32,7 @@ public abstract class ExchangeWebSocketClient {
     @Getter
     private final SubscriptionManager subscriptionManager;
 
-    private WebSocketClient webSocketClient;
+    private volatile WebSocketClient webSocketClient;
 
     protected ExchangeWebSocketClient(ExchangeConfig exchangeConfig) {
         this.exchangeConfig = exchangeConfig;
@@ -52,6 +52,10 @@ public abstract class ExchangeWebSocketClient {
                 .autoReconnect(exchangeConfig.isAutoReconnect())
                 .build();
 
+        // 上一次的实例可能还在后台重连，不关掉会出现两条连接
+        if (webSocketClient != null) {
+            webSocketClient.disconnect();
+        }
         webSocketClient = new WebSocketClient(clientConfig, new WebSocketClientHandler.WebSocketMessageListener() {
             @Override
             public void onMessage(SocketSession session, String message) {
@@ -85,6 +89,8 @@ public abstract class ExchangeWebSocketClient {
         subscriptionManager.clear();
         if (webSocketClient != null) {
             webSocketClient.disconnect();
+            // 丢掉实例：看门狗的 forceReconnect 不能把主动停掉的连接再连起来
+            webSocketClient = null;
         }
     }
 
@@ -119,26 +125,26 @@ public abstract class ExchangeWebSocketClient {
      * 发送消息
      */
     protected void sendMessage(String message) {
-        if (webSocketClient != null && webSocketClient.isConnected()) {
-            webSocketClient.send(message);
+        WebSocketClient client = webSocketClient;
+        if (client != null && client.isConnected()) {
+            client.send(message);
         } else {
             log.warn("[{}] Cannot send message, not connected", exchangeConfig.getExchangeType().getCode());
         }
     }
 
-    /**
-     * 看门狗获取当前连接状态。
-     */
     public boolean isConnected() {
-        return webSocketClient != null && webSocketClient.isConnected();
+        WebSocketClient client = webSocketClient;
+        return client != null && client.isConnected();
     }
 
     /**
      * 距上次收到消息的毫秒数。返回 -1 表示 client 尚未初始化或从未收到过消息。
      */
     public long getMillisSinceLastMessage() {
-        if (webSocketClient == null) return -1;
-        long last = webSocketClient.getLastMessageAt();
+        WebSocketClient client = webSocketClient;
+        if (client == null) return -1;
+        long last = client.getLastMessageAt();
         if (last <= 0) return -1;
         return System.currentTimeMillis() - last;
     }
@@ -147,9 +153,10 @@ public abstract class ExchangeWebSocketClient {
      * 强制重连（看门狗触发用）。
      */
     public void forceReconnect() throws Exception {
-        if (webSocketClient == null) return;
+        WebSocketClient client = webSocketClient;
+        if (client == null) return;
         log.warn("[{}] force reconnect triggered", exchangeConfig.getExchangeType().getCode());
-        webSocketClient.reconnect();
+        client.reconnect();
     }
 
     /**

@@ -498,7 +498,13 @@ public class StrategyServiceImpl implements IStrategyService {
             // 1. 如果未连接，自动启动
             if (!ds.isConnected()) {
                 log.info("[AutoSubscribe] Data source '{}' is not connected, starting...", ds.exchangeCode());
-                ds.start();
+                try {
+                    ds.start();
+                } catch (Exception e) {
+                    // 后台会继续重连；订阅照常登记，连上后由数据源统一订阅
+                    log.error("[AutoSubscribe] Data source '{}' failed to start, registering subscriptions anyway: {}",
+                            ds.exchangeCode(), e.getMessage());
+                }
             }
 
             // 2. 收集策略所有用到的周期（含指标自定义周期）

@@ -31,5 +31,7 @@ dependencies {
     testImplementation libs.spring.boot.starter.test
     // 仅测试使用：历史回放需要同时使用真实的 TargetPositionService（order-service）和 TargetBacktestService
     testImplementation project(':service:order-service')
+    // 仅测试使用：用真实的 BinanceWsDataSource 验证连接失败时订阅仍登记
+    testImplementation project(':framework:socket-framework-starter')
     testImplementation(testFixtures(project(':service:order-service')))
 }

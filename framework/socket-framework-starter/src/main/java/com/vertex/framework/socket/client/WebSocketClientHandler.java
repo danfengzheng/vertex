@@ -57,7 +57,7 @@ public class WebSocketClientHandler extends SimpleChannelInboundHandler<Object> 
                 }
             } catch (WebSocketHandshakeException e) {
                 log.error("WebSocket handshake failed", e);
-                handshakeFuture.setFailure(e);
+                handshakeFuture.tryFailure(e);
             }
             return;
         }
@@ -84,6 +84,10 @@ public class WebSocketClientHandler extends SimpleChannelInboundHandler<Object> 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         log.info("WebSocket client disconnected: {}", ctx.channel().remoteAddress());
+        // 握手期间断开立即判失败，不必等满超时
+        if (!handshakeFuture.isDone()) {
+            handshakeFuture.tryFailure(new IllegalStateException("connection closed during handshake"));
+        }
         if (messageListener != null) {
             messageListener.onDisconnected(SocketSession.getFromChannel(ctx.channel()));
         }
@@ -94,7 +98,7 @@ public class WebSocketClientHandler extends SimpleChannelInboundHandler<Object> 
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         log.error("WebSocket client error", cause);
         if (!handshakeFuture.isDone()) {
-            handshakeFuture.setFailure(cause);
+            handshakeFuture.tryFailure(cause);
         }
         if (messageListener != null) {
             messageListener.onError(SocketSession.getFromChannel(ctx.channel()), cause);

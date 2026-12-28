@@ -21,8 +21,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -53,8 +56,11 @@ class TargetStrategyProcessorTest {
         @Override
         public void onTargetLevels(Strategy strategy, List<TargetBarLevel> levels) {
             submitted.add(levels);
+            duringSubmit.run();
         }
     };
+    /** 订单服务处理期间执行的动作 */
+    private volatile Runnable duringSubmit = () -> { };
     private Strategy strategy;
 
     @BeforeEach
@@ -341,17 +347,49 @@ class TargetStrategyProcessorTest {
     }
 
     @Test
-    void concurrentTriggersProcessOnce() throws Exception {
+    void triggerArrivingWhileProcessingIsSkipped() throws Exception {
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        duringSubmit = () -> {
+            inside.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        };
         ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
+            Future<?> first = pool.submit(() -> processor.process(strategy, afterLatestClosed()));
+            assertTrue(inside.await(10, TimeUnit.SECONDS));
+            List<Future<?>> others = new ArrayList<>();
             for (int i = 0; i < 8; i++) {
-                pool.submit(() -> processor.process(strategy, afterLatestClosed()));
+                others.add(pool.submit(() -> processor.process(strategy, afterLatestClosed())));
             }
-            pool.shutdown();
-            assertTrue(pool.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS));
+            // 第一次处理还没结束，后到的触发要直接返回
+            for (Future<?> other : others) {
+                other.get(10, TimeUnit.SECONDS);
+            }
+            assertFalse(first.isDone());
+            release.countDown();
+            first.get(10, TimeUnit.SECONDS);
         } finally {
+            release.countDown();
             pool.shutdownNow();
         }
+        assertEquals(1, submitted.size());
+    }
+
+    @Test
+    void nothingIsResubmittedOnceBarTimeHasAdvanced() {
+        duringSubmit = () -> {
+            TargetState state = new TargetState();
+            state.setLastBarTime(submitted.get(0).get(0).barTime());
+            when(states.selectById(7L)).thenReturn(state);
+        };
+        processor.process(strategy, afterLatestClosed());
+        processor.process(strategy, afterLatestClosed() + 60_000L);
+
         assertEquals(1, submitted.size());
     }
 

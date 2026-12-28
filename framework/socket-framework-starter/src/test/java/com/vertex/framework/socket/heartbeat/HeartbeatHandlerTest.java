@@ -17,14 +17,15 @@ import static org.mockito.Mockito.verify;
  * {@link HeartbeatHandler} 关键行为验证。
  * <p>
  * 覆盖 2026-09-03 事故核心修复：exceptionCaught 必须 fireExceptionCaught 传给下游，
- * 否则 ReconnectHandler 收不到异常事件，重连机制彻底失效。
+ * 否则下游收不到异常事件。
  * </p>
  */
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class HeartbeatHandlerTest {
 
-    @Mock ChannelHandlerContext ctx;
+    /** 日志里取 ctx.channel().remoteAddress()，channel 不能是 null */
+    @Mock(answer = org.mockito.Answers.RETURNS_DEEP_STUBS) ChannelHandlerContext ctx;
     @Mock HeartbeatStrategy strategy;
 
     @Test

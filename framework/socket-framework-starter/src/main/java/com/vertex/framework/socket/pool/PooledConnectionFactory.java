@@ -26,7 +26,12 @@ public class PooledConnectionFactory extends BasePooledObjectFactory<WebSocketCl
     @Override
     public WebSocketClient create() throws Exception {
         WebSocketClient client = new WebSocketClient(config, messageListener);
-        client.connect();
+        try {
+            client.connect();
+        } catch (Exception e) {
+            client.disconnect(); // 这个实例不会进池，不能让它在后台继续重连
+            throw e;
+        }
         log.debug("Created new pooled WebSocket connection");
         return client;
     }

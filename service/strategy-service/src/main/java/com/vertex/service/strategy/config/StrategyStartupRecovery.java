@@ -164,7 +164,13 @@ public class StrategyStartupRecovery {
         // 1. 如果未连接，自动启动
         if (!ds.isConnected()) {
             log.info("[StartupRecovery] Starting data source '{}'...", ds.exchangeCode());
-            ds.start();
+            try {
+                ds.start();
+            } catch (Exception e) {
+                // 后台会继续重连；订阅照常登记，连上后由数据源统一订阅
+                log.error("[StartupRecovery] Data source '{}' failed to start, registering subscriptions anyway: {}",
+                        ds.exchangeCode(), e.getMessage());
+            }
         }
 
         // 2. 获取当前已有的订阅，避免重复
