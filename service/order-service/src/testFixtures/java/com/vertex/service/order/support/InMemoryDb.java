@@ -37,6 +37,14 @@ public final class InMemoryDb {
 
     private final Map<Class<?>, Table<?>> tables = new LinkedHashMap<>();
 
+    /** 只执行 wrapper 里的 SET 部分，供用 mock mapper 的测试让列级更新生效 */
+    public static <T> int applySet(Class<T> type, T row, Wrapper<T> wrapper) {
+        Table<T> table = new Table<>(type);
+        BeanWrapperImpl bean = new BeanWrapperImpl(row);
+        Assignment.parse(wrapper).forEach(a -> a.apply(table, bean));
+        return 1;
+    }
+
     public <T, M> M mapper(Class<M> mapperType, Class<T> entityType) {
         Table<T> table = (Table<T>) tables.computeIfAbsent(entityType, Table::new);
         return (M) Proxy.newProxyInstance(mapperType.getClassLoader(), new Class[]{mapperType}, (proxy, method, args) -> {

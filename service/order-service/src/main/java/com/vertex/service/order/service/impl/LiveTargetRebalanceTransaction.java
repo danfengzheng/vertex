@@ -103,7 +103,12 @@ public class LiveTargetRebalanceTransaction {
      */
     @Transactional(rollbackFor = Exception.class)
     public Settlement settle(Strategy strategy, Order result) {
+        // 有成交时与终态一起标记手续费待记：事务提交后退出，由轮询任务补记
+        boolean hasFill = result.getStatus() == OrderStatus.FILLED && result.getFilledQuantity() != null
+                && result.getFilledQuantity().signum() > 0;
+        result.setFeePending(hasFill ? Boolean.TRUE : null);
         if (!settlement.claimResult(result)) {
+            result.setFeePending(null);
             log.info("[Target] 策略 [{}] 订单 {} 已被其他线程结算，跳过", strategy.getName(), result.getId());
             return Settlement.SKIPPED;
         }
@@ -138,6 +143,16 @@ public class LiveTargetRebalanceTransaction {
         boolean newPosition = increase && openPosition(strategy) == null;
         positionManagementService.updatePosition(result);
         clearRetry(state);
+
+        // 手续费记到本单成交进入（加仓）或平掉（减仓 / 全平）的持仓
+        Position booked = increase ? openPosition(strategy) : null;
+        Long feePositionId = increase ? (booked == null ? null : booked.getId()) : plan.prePositionId();
+        if (feePositionId != null) {
+            result.setFeePositionId(feePositionId);
+            orderMapper.update(null, new LambdaUpdateWrapper<Order>()
+                    .eq(Order::getId, result.getId())
+                    .set(Order::getFeePositionId, feePositionId));
+        }
 
         if (increase) {
             Position position = openPosition(strategy);

@@ -108,4 +108,23 @@ public class Order extends BaseEntity {
      * </p>
      */
     private Integer takeProfitStage;
+
+    /**
+     * 合约实盘：已入账、真实手续费尚未记。用包装类型，null 时更新语句不写这一列，
+     * 避免内存里的旧对象把它改回去。
+     */
+    private Boolean feePending;
+
+    /** 手续费应记到的持仓 */
+    private Long feePositionId;
+
+    /** 限价开仓单已入账的累计成交量 / 成交额 */
+    private BigDecimal bookedQuantity;
+    private BigDecimal bookedQuote;
+
+    /** 限价开仓单成交进入的持仓；与首笔入账同一事务写入 */
+    private Long openPositionId;
+
+    /** 持仓平掉后又成交的部分待全平 */
+    private Boolean closeExtra;
 }

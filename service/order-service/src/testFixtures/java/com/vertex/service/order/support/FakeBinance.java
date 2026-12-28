@@ -63,6 +63,8 @@ public final class FakeBinance implements Interceptor {
         public BigDecimal quantity;
         public BigDecimal executed = BigDecimal.ZERO;
         public BigDecimal price;
+        /** 累计成交额 */
+        public BigDecimal quote = BigDecimal.ZERO;
         public String status = "NEW";
     }
 
@@ -79,6 +81,8 @@ public final class FakeBinance implements Interceptor {
     public volatile boolean hedge = true;
     public volatile boolean modeQueryFails;
     public volatile boolean lookupFails;
+    /** 撤单请求超时且没有生效 */
+    public volatile boolean cancelFails;
     public volatile boolean accountFails;
     /** 非 0 时设置杠杆返回该错误码 */
     public volatile int leverageErrorCode;
@@ -121,7 +125,10 @@ public final class FakeBinance implements Interceptor {
     public synchronized void finish(String clientOrderId, String status, double totalFraction) {
         FakeOrder order = byClientId(clientOrderId);
         BigDecimal target = portion(order.quantity, totalFraction);
-        apply(order, target.subtract(order.executed));
+        if (target.compareTo(order.executed) > 0) {
+            order.price = price; // 挂单之后的成交按当时价格
+            apply(order, target.subtract(order.executed));
+        }
         order.status = status;
     }
 
@@ -150,7 +157,8 @@ public final class FakeBinance implements Interceptor {
     public Response intercept(Chain chain) throws IOException {
         okhttp3.Request request = chain.request();
         String raw = request.url().encodedQuery();
-        if (request.body() != null) {
+        // DELETE 带空请求体，参数在 URL 上
+        if (request.body() != null && request.body().contentLength() > 0) {
             Buffer buffer = new Buffer();
             request.body().writeTo(buffer);
             raw = buffer.readUtf8();
@@ -238,8 +246,8 @@ public final class FakeBinance implements Interceptor {
             for (FakeOrder o : orders) {
                 if (o.orderId.equals(p.get("orderId")) && o.executed.signum() > 0) {
                     trades.add(new JSONObject().fluentPut("qty", o.executed.toPlainString())
-                            .fluentPut("price", o.price.toPlainString())
-                            .fluentPut("commission", o.executed.multiply(o.price).multiply(feeRate).toPlainString())
+                            .fluentPut("price", average(o).toPlainString())
+                            .fluentPut("commission", o.quote.multiply(feeRate).toPlainString())
                             .fluentPut("commissionAsset", "USDT"));
                 }
             }
@@ -247,6 +255,15 @@ public final class FakeBinance implements Interceptor {
         }
         if (path.endsWith("/order") && call.method().equals("POST")) {
             return placeOrder(call);
+        }
+        if (path.endsWith("/order") && call.method().equals("DELETE")) {
+            if (cancelFails) throw new SocketTimeoutException("cancel");
+            FakeOrder o = byClientId(p.get("origClientOrderId"));
+            if (o == null || !(o.status.equals("NEW") || o.status.equals("PARTIALLY_FILLED"))) {
+                return Reply.error(-2011, "Unknown order sent.");
+            }
+            o.status = "CANCELED";
+            return Reply.ok(json(o));
         }
         if (path.endsWith("/order") && call.method().equals("GET")) {
             if (lookupFails) throw new SocketTimeoutException("lookup");
@@ -319,13 +336,18 @@ public final class FakeBinance implements Interceptor {
         boolean plus = "SHORT".equals(order.positionSide) ? "SELL".equals(order.side) : "BUY".equals(order.side);
         legs.merge(order.symbol + ":" + order.positionSide, plus ? quantity : quantity.negate(), BigDecimal::add);
         order.executed = order.executed.add(quantity);
+        order.quote = order.quote.add(quantity.multiply(order.price));
+    }
+
+    private static BigDecimal average(FakeOrder o) {
+        return o.executed.signum() > 0 ? o.quote.divide(o.executed, 10, RoundingMode.HALF_UP) : BigDecimal.ZERO;
     }
 
     private static JSONObject json(FakeOrder o) {
         return new JSONObject().fluentPut("orderId", o.orderId).fluentPut("clientOrderId", o.clientOrderId)
                 .fluentPut("status", o.status)
                 .fluentPut("executedQty", o.executed.toPlainString())
-                .fluentPut("avgPrice", o.executed.signum() > 0 ? o.price.toPlainString() : "0")
-                .fluentPut("cumQuote", o.executed.multiply(o.price).toPlainString());
+                .fluentPut("avgPrice", average(o).toPlainString())
+                .fluentPut("cumQuote", o.quote.toPlainString());
     }
 }

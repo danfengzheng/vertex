@@ -59,9 +59,10 @@ public class OrderServiceImpl implements IOrderService {
             throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
         }
         // 已提交的合约平仓单可能已在交易所成交，这里只改本地状态会让系统再平一次
-        // TARGET 订单（含加仓）结果未知时同样不能只改本地状态，否则成交会漏记
+        // 开仓单（含 TARGET 加仓、挂着的限价单）同样不能只改本地状态，否则成交会漏记
         if (order.getStatus() == OrderStatus.SUBMITTED && order.getClientOrderId() != null
-                && (order.isReduceOnly() || order.getClientOrderId().startsWith("vxt"))) {
+                && (order.isReduceOnly() || order.getClientOrderId().startsWith("vxt")
+                || order.getClientOrderId().startsWith("vxo"))) {
             throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
         }
         order.setStatus(OrderStatus.CANCELLED);

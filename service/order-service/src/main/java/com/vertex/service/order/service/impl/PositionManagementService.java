@@ -671,6 +671,31 @@ public class PositionManagementService {
     }
 
     /**
+     * 平仓已按下单回报价入账后，补记手续费，并把成交明细均价与回报价的差额并入盈亏。
+     * 结果与“先查成交明细再入账”相同。
+     */
+    public void adjustClose(Long positionId, BigDecimal quantity, BigDecimal bookedPrice,
+                            BigDecimal actualPrice, BigDecimal fee) {
+        Position position = positionMapper.selectById(positionId);
+        if (position == null) return;
+        BigDecimal delta = actualPrice.subtract(bookedPrice).multiply(quantity);
+        if (position.getSide() == PositionSide.SHORT) delta = delta.negate();
+        delta = delta.subtract(fee == null ? BigDecimal.ZERO : fee);
+        LambdaUpdateWrapper<Position> update = new LambdaUpdateWrapper<Position>()
+                .eq(Position::getId, positionId)
+                .setSql("realized_pnl = COALESCE(realized_pnl, 0) + {0}", delta);
+        if (actualPrice.compareTo(bookedPrice) != 0) {
+            position.setCurrentPrice(actualPrice);
+            updateUnrealizedPnl(position);
+            update.set(Position::getCurrentPrice, actualPrice)
+                    .set(position.getStatus() == PositionStatus.CLOSED, Position::getClosePrice, actualPrice)
+                    .set(position.getStatus() != PositionStatus.CLOSED,
+                            Position::getUnrealizedPnl, position.getUnrealizedPnl());
+        }
+        positionMapper.update(null, update);
+    }
+
+    /**
      * 仅更新 open_bar_count（K线计数），避免全量 updateById 覆盖其他并发写入的字段。
      */
     public void updateOpenBarCount(Position position) {
@@ -797,6 +822,37 @@ public class PositionManagementService {
                 .set(Position::getUnrealizedPnl,   existing.getUnrealizedPnl())
                 .set(Position::getInitialQuantity, existing.getInitialQuantity())
                 .set(Position::getTakeProfitStage, existing.getTakeProfitStage()));
+    }
+
+    /**
+     * 限价开仓单的后续成交：持仓已触发过止盈或止损已保本 / 移动时，只并入数量和均价，
+     * 保留现有止损止盈价和阶段。
+     */
+    public void addKeepingStages(Position existing, BigDecimal quantity, BigDecimal price) {
+        BigDecimal total = existing.getQuantity().add(quantity);
+        BigDecimal average = existing.getEntryPrice().multiply(existing.getQuantity())
+                .add(price.multiply(quantity))
+                .divide(total, 10, RoundingMode.HALF_UP);
+        existing.setQuantity(total);
+        existing.setEntryPrice(average);
+        existing.setCurrentPrice(price);
+        BigDecimal initial = existing.getInitialQuantity();
+        existing.setInitialQuantity(initial == null ? total : initial.add(quantity));
+        updateUnrealizedPnl(existing);
+        positionMapper.update(null, new LambdaUpdateWrapper<Position>()
+                .eq(Position::getId, existing.getId())
+                .set(Position::getQuantity, total)
+                .set(Position::getEntryPrice, average)
+                .set(Position::getCurrentPrice, price)
+                .set(Position::getUnrealizedPnl, existing.getUnrealizedPnl())
+                .set(Position::getInitialQuantity, existing.getInitialQuantity()));
+    }
+
+    /** 清掉止盈价（多出的仓位马上全平，不再挂止盈） */
+    public void clearTakeProfit(Long positionId) {
+        positionMapper.update(null, new LambdaUpdateWrapper<Position>()
+                .eq(Position::getId, positionId)
+                .set(Position::getTakeProfit, null));
     }
 
     /**
