@@ -911,6 +911,17 @@ public class TradeExecutionService {
                     order.setFilledQuantity(positionQuantity);
                 }
 
+                // 模拟盘合约开仓：把策略的杠杆和保证金模式带到持仓（实盘在 finishLiveOpen 里设置）
+                // 页面确认订单时不传 strategy，需自行查出
+                if (mt != null && mt.isFutures() && !order.isReduceOnly()) {
+                    Strategy source = strategy != null || order.getStrategyId() == null
+                            ? strategy : strategyRefMapper.selectById(order.getStrategyId());
+                    if (source != null) {
+                        order.setLeverage(source.getLeverage());
+                        order.setMarginType(source.getMarginType());
+                    }
+                }
+
                 positionManagementService.updatePosition(order);
 
                 // 设置止盈止损（开仓订单 + 策略有配置；含现货BUY和合约SHORT开仓）
