@@ -71,6 +71,10 @@ public class FuturesOrderFillTask {
         if (order.getStatus() != OrderStatus.SUBMITTED) {
             throw new IllegalArgumentException("订单状态为 " + order.getStatus() + "，仅 SUBMITTED 状态可同步");
         }
+        if (order.getClientOrderId() != null && order.getClientOrderId().startsWith("vxs")) {
+            tradeExecutionService.reconcileSpotOrder(order);
+            return;
+        }
         if (order.getExchangeOrderId() == null && !isTrackedClose(order) && !isTargetOrder(order)
                 && !isTrackedOpen(order)) {
             throw new IllegalArgumentException("订单尚未提交到交易所，无 exchangeOrderId");
@@ -87,6 +91,7 @@ public class FuturesOrderFillTask {
         tradeExecutionService.retryTargetExtraCloses();
         retryPendingFees();
         tradeExecutionService.retryExtraOpenCloses();
+        pollSubmittedSpotOrders();
         // 查询所有 SUBMITTED 状态的合约实盘订单（有 exchangeOrderId 说明已提交到 Binance）
         List<Order> orders = orderMapper.selectList(new LambdaQueryWrapper<Order>()
                 .eq(Order::getStatus, OrderStatus.SUBMITTED)
@@ -112,6 +117,22 @@ public class FuturesOrderFillTask {
                 pollSingleOrder(order);
             } catch (Exception e) {
                 log.error("[FillPoller] Error polling order {}: {}", order.getId(), e.getMessage(), e);
+            }
+        }
+    }
+
+    /** 结果未知的现货实盘单（买卖都带 vxs 订单号） */
+    private void pollSubmittedSpotOrders() {
+        List<Order> orders = orderMapper.selectList(new LambdaQueryWrapper<Order>()
+                .eq(Order::getStatus, OrderStatus.SUBMITTED)
+                .eq(Order::getTradeMode, ExecutionMode.LIVE)
+                .likeRight(Order::getClientOrderId, "vxs")
+                .eq(Order::getDeleted, 0));
+        for (Order order : orders) {
+            try {
+                tradeExecutionService.reconcileSpotOrder(order);
+            } catch (Exception e) {
+                log.error("[FillPoller] Error polling spot order {}: {}", order.getId(), e.getMessage(), e);
             }
         }
     }

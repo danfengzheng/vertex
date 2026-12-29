@@ -116,6 +116,13 @@ public class TradeExecutionService {
     private final java.util.Set<Long> noStopAlerted = ConcurrentHashMap.newKeySet();
     /** 已发过“入账失败”通知的订单 */
     private final java.util.Set<Long> bookingFailedAlerted = ConcurrentHashMap.newKeySet();
+    /** 现货持仓上次没有成交的自动卖单的下单时间（clock 毫秒）；有卖单成交或持仓平掉后清除 */
+    private final ConcurrentHashMap<Long, Long> lastAutoSellAt = new ConcurrentHashMap<>();
+    /** 已发过“卖出失败”通知的现货持仓；有卖单成交或持仓平掉后清除 */
+    private final java.util.Set<Long> spotSellAlerted = ConcurrentHashMap.newKeySet();
+    private static final long MIN_AUTO_SELL_GAP_MS = 10_000L;
+    /** 限频用的单调时钟（毫秒），测试中替换 */
+    private java.util.function.LongSupplier clock = () -> System.nanoTime() / 1_000_000;
     /** 开仓单发出不足这么久时，查不到不算不存在 */
     private static final long OPEN_NOT_FOUND_AFTER_MS = 10_000L;
     /** 增量价偏离订单均价超过这个比例视为不合理 */
@@ -263,6 +270,8 @@ public class TradeExecutionService {
     // ─── 现货信号处理 ─────────────────────────────────────────
 
     private void executeSignalSpot(Strategy strategy, Signal signal) {
+        // 先核实结果未知的现货买单：已成交的会入账，随后的卖出信号才能处理到它
+        boolean unconfirmedBuy = hasUnconfirmedSpotBuy(strategy.getId());
         Position openPosition = positionManagementService.findOpenPosition(
                 strategy.getId(), strategy.getAccountId(),
                 strategy.getExchange(), strategy.getSymbol());
@@ -287,6 +296,10 @@ public class TradeExecutionService {
         }
 
         OrderSide side = signal.getSignalType() == SignalType.BUY ? OrderSide.BUY : OrderSide.SELL;
+        if (side == OrderSide.BUY && unconfirmedBuy) {
+            log.warn("[Spot] Strategy [{}] has an unconfirmed buy order, skip BUY", strategy.getName());
+            return;
+        }
         BigDecimal quantity;
         // 平仓以持仓自身的模式为准：策略可能在持仓期间切换过 PAPER/LIVE
         ExecutionMode closeMode = openPosition != null && openPosition.getTradeMode() != null
@@ -305,17 +318,15 @@ public class TradeExecutionService {
                     return;
                 }
                 try {
-                    // 锁内二次确认：防止 Task 在我们拿锁前已完成关单
-                    if (!positionManagementService.isStillOpen(openPosition.getId())) {
-                        log.info("[Spot] Position {} already closed, skipping SELL signal close",
-                                openPosition.getId());
-                        return;
-                    }
+                    // 锁内二次确认：Task 可能已完成关单，或还有结果未知的卖单
+                    if (!prepareLiveSpotClose(openPosition)) return;
                     BigDecimal closeQty = openPosition.getQuantity();
                     if (closeQty == null || closeQty.compareTo(BigDecimal.ZERO) <= 0) {
                         log.warn("Strategy [{}] has invalid close quantity for LIVE SPOT SELL", strategy.getName());
                         return;
                     }
+                    // MANUAL 模式只建待确认订单，不算自动卖单
+                    if (strategy.getTradeMode() != TradeMode.MANUAL && !claimAutoSell(openPosition.getId())) return;
                     // 在锁内提交订单，与 Task 的 executeCloseInternal() 完全串行
                     submitOpenOrder(strategy, signal, side, closeQty, false, null, closeMode);
                 } finally {
@@ -455,6 +466,15 @@ public class TradeExecutionService {
      * </ol>
      */
     public void executeClose(Position position) {
+        close(position, false);
+    }
+
+    /** 页面手动平仓：现货实盘卖单不限频，没有成交时抛出原因 */
+    public void executeManualClose(Position position) {
+        close(position, true);
+    }
+
+    private void close(Position position, boolean manual) {
         ReentrantLock lock = positionCloseLocks.computeIfAbsent(position.getId(), id -> new ReentrantLock(true));
         if (!lock.tryLock()) {
             log.info("[Close] Position {} is already being closed by another thread, skipping duplicate close",
@@ -462,7 +482,7 @@ public class TradeExecutionService {
             return;
         }
         try {
-            executeCloseInternal(position);
+            executeCloseInternal(position, manual);
         } finally {
             lock.unlock();
         }
@@ -471,7 +491,7 @@ public class TradeExecutionService {
     /**
      * 平仓实际执行逻辑（在 per-position 锁保护下调用）。
      */
-    private void executeCloseInternal(Position position) {
+    private void executeCloseInternal(Position position, boolean manual) {
         // 在锁保护下再次确认持仓仍为 OPEN（双重检验：应用层串行 + DB 层 CAS 兜底）
         if (!positionManagementService.isStillOpen(position.getId())) {
             log.info("[Close] Position {} is no longer OPEN, skipping duplicate close", position.getId());
@@ -520,6 +540,13 @@ public class TradeExecutionService {
         }
 
         if (isFutures && !prepareLiveFuturesClose(position)) return;
+        if (!isFutures && !prepareLiveSpotClose(position)) {
+            if (manual && positionManagementService.isStillOpen(position.getId())) {
+                throw new BizException(GlobalError.PARAM_ERROR.getCode(), "还有结果未确认的卖单，暂不能平仓");
+            }
+            return;
+        }
+        if (!isFutures && !manual && !claimAutoSell(position.getId())) return;
 
         // 确定平仓方向：平 LONG → SELL；平 SHORT → BUY
         OrderSide closeSide = (isFutures && position.getSide() == PositionSide.SHORT)
@@ -561,6 +588,7 @@ public class TradeExecutionService {
 
         doExecute(order, null);
         if (isFutures) afterFullClose(position, order);
+        else if (manual) throwIfNotSold(order);
     }
 
     /**
@@ -648,6 +676,10 @@ public class TradeExecutionService {
             // 对账可能刚补记了本档的成交
             Integer stage = positionManagementService.getTakeProfitStage(position.getId());
             if (stage != null && stage >= targetStage) return;
+        } else if (position.getTradeMode() == ExecutionMode.LIVE) {
+            if (!prepareLiveSpotClose(position)) return;
+            Integer stage = positionManagementService.getTakeProfitStage(position.getId());
+            if (stage != null && stage >= targetStage) return;
         }
 
         // inflight 防重：本持仓存在未结算的减仓订单 → 本轮跳过
@@ -665,7 +697,7 @@ public class TradeExecutionService {
         if (partialQty.compareTo(remainQty) >= 0) {
             log.info("[PartialClose] partialQty {} >= remain {} for position {}, degrade to full close",
                     partialQty, remainQty, position.getId());
-            executeCloseInternal(position);
+            executeCloseInternal(position, false);
             return;
         }
 
@@ -692,7 +724,7 @@ public class TradeExecutionService {
             // 对齐后仍 >= 剩余，走全平路径
             log.info("[PartialClose] Aligned qty {} >= remain {}, fallback to full close for position {}",
                     closeQty, remainQty, position.getId());
-            executeCloseInternal(position);
+            executeCloseInternal(position, false);
             return;
         }
 
@@ -711,6 +743,7 @@ public class TradeExecutionService {
         }
 
         // LIVE：提交 reduceOnly / SELL 减仓单
+        if (!isFutures && !claimAutoSell(position.getId())) return;
         OrderSide closeSide = (isFutures && position.getSide() == PositionSide.SHORT)
                 ? OrderSide.BUY : OrderSide.SELL;
         Order order = new Order();
@@ -806,6 +839,10 @@ public class TradeExecutionService {
                     && (hasUnconfirmedOpen(order.getStrategyId()) || hasExtraPending(order.getStrategyId()))) {
                 throw new BizException(GlobalError.TRADE_API_ERROR, "该策略还有结果未确认的开仓单，暂不能下单");
             }
+            boolean liveSpot = isLiveSpot(order);
+            if (liveSpot && order.getSide() == OrderSide.BUY && hasUnconfirmedSpotBuy(order.getStrategyId())) {
+                throw new BizException(GlobalError.TRADE_API_ERROR, "该策略还有结果未确认的开仓单，暂不能下单");
+            }
             Strategy source = strategy != null ? strategy : strategyRefMapper.selectById(order.getStrategyId());
             if (source == null && isOpening(order)) {
                 throw new BizException(GlobalError.STRATEGY_NOT_FOUND.getCode(),
@@ -814,6 +851,10 @@ public class TradeExecutionService {
             if (isOpening(order) && positionManagementService.findOpenPosition(order.getStrategyId(),
                     order.getAccountId(), order.getExchange(), order.getSymbol()) != null) {
                 throw new BizException(GlobalError.PARAM_ERROR.getCode(), "已有持仓，请先平仓或拒绝该订单");
+            }
+            if (liveSpot && order.getSide() == OrderSide.SELL) {
+                confirmSpotSell(order, source);
+                return;
             }
             submitConfirmed(order, source);
         } finally {
@@ -832,6 +873,8 @@ public class TradeExecutionService {
         if (isLiveFutures(order)) {
             order.setClientOrderId(clientOrderId(order));
             if (!order.isReduceOnly()) paperTradingService.recordSpotRefPrice(order);
+        } else if (isLiveSpot(order)) {
+            trackSpot(order);
         }
         claimPending(order);
         doExecute(order, strategy);
@@ -865,6 +908,10 @@ public class TradeExecutionService {
     // ─── 内部执行 ─────────────────────────────────────────────
 
     private void doExecute(Order order, Strategy strategy) {
+        if (isLiveSpot(order)) {
+            executeSpotOrder(order, strategy);
+            return;
+        }
         boolean liveFutures = isLiveFutures(order);
         if (liveFutures) {
             order.setClientOrderId(clientOrderId(order));
@@ -978,13 +1025,16 @@ public class TradeExecutionService {
     }
 
     /**
-     * 合约实盘订单在插入时就带上自定义订单号：进程在任何时刻退出，库里的 SUBMITTED 订单都能凭它核实。
+     * 实盘订单在插入时就带上自定义订单号：进程在任何时刻退出，库里的 SUBMITTED 订单都能凭它核实。
      */
     private void insertOrder(Order order) {
         if (isLiveFutures(order)) {
             order.setId(IdWorker.getId());
             order.setClientOrderId(clientOrderId(order));
             if (!order.isReduceOnly()) paperTradingService.recordSpotRefPrice(order);
+        } else if (isLiveSpot(order)) {
+            order.setId(IdWorker.getId());
+            trackSpot(order);
         }
         orderMapper.insert(order);
     }
@@ -1079,8 +1129,9 @@ public class TradeExecutionService {
     /** 交易所已成交但本地入账事务失败：每张订单告警一次，订单保持 SUBMITTED 继续重试 */
     private void alertBookingFailed(Order order, String state) {
         if (bookingFailedAlerted.add(order.getId())) {
+            String kind = isLiveSpot(order) && order.getSide() == OrderSide.SELL ? "卖出单" : "开仓单";
             compositeTradeNotifier.notifyCloseFailureAsync(order, "BOOKING_FAILED",
-                    "开仓单已在交易所成交，但本地入账失败，" + state + "。系统会继续重试，请在币安核对 "
+                    kind + "已在交易所成交，但本地入账失败，" + state + "。系统会继续重试，请在币安核对 "
                             + order.getSymbol() + "，订单号 " + order.getClientOrderId());
         }
     }
@@ -1095,6 +1146,10 @@ public class TradeExecutionService {
     /** 查手续费（事务外）并记账；失败时保留 fee_pending，由轮询任务重试 */
     public void bookPendingFee(Order order) {
         if (!Boolean.TRUE.equals(order.getFeePending())) return;
+        if (isTrackedSpot(order)) {
+            bookSpotFee(order, null);
+            return;
+        }
         try {
             settlement.applyFee(order, tradeFeeService.resolveLiveFuturesFill(order));
         } catch (Exception e) {
@@ -1432,6 +1487,406 @@ public class TradeExecutionService {
                 .eq(Order::getDeleted, 0));
     }
 
+    // ─── 现货实盘 ─────────────────────────────────────────
+    // 订单号先落库再发送；结果不明只查单不重发；终态、持仓、止损同一事务；手续费在事务之后记。
+
+    /** 现货实盘单的自定义订单号前缀，买卖都用 */
+    private static final String SPOT_ORDER_PREFIX = "vxs";
+    /** 成交明细取不到时，按现货最高普通费率从买入数量里扣，保证记下的数量卖得出去 */
+    private static final BigDecimal SPOT_FALLBACK_FEE_RATE = new BigDecimal("0.001");
+
+    private static boolean isLiveSpot(Order order) {
+        return order.getTradeMode() == ExecutionMode.LIVE
+                && (order.getMarketType() == null || order.getMarketType() == MarketType.SPOT);
+    }
+
+    private static boolean isTrackedSpot(Order order) {
+        return order.getClientOrderId() != null && order.getClientOrderId().startsWith(SPOT_ORDER_PREFIX);
+    }
+
+    private static void trackSpot(Order order) {
+        order.setMarketType(MarketType.SPOT);
+        order.setClientOrderId(SPOT_ORDER_PREFIX + order.getId());
+    }
+
+    private void executeSpotOrder(Order order, Strategy strategy) {
+        String[] credentials;
+        try {
+            if (!applySlippageProtection(order)) {
+                orderMapper.updateById(order);
+                compositeTradeNotifier.notifyOrderFilled(order);
+                return;
+            }
+            credentials = accountService.getDecryptedCredentials(order.getAccountId());
+            // 限价转换后的类型和价格在下单前落库
+            orderMapper.updateById(order);
+        } catch (Exception e) {
+            log.error("Trade execution failed for order {}: {}", order.getId(), e.getMessage(), e);
+            reject(order, e.getMessage());
+            orderMapper.updateById(order);
+            alertSpotSellFailed(order);
+            return;
+        }
+
+        JSONObject result;
+        try {
+            result = binanceTradeClient.placeTrackedOrder(credentials[0], credentials[1], order.getSymbol(),
+                    order.getSide().name(), order.getOrderType().name(), order.getQuantity(), order.getPrice(),
+                    order.getClientOrderId());
+        } catch (BinanceFuturesClient.OrderNotSentException e) {
+            reject(order, e.getMessage());
+            if (claimResult(order)) alertSpotSellFailed(order);
+            return;
+        } catch (Exception e) {
+            String error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            if (FuturesCloseService.isDefinitiveRejection(error)) {
+                reject(order, error);
+                if (claimResult(order)) alertSpotSellFailed(order);
+                return;
+            }
+            log.warn("[Spot] Order {} result unknown: {}", order.getClientOrderId(), error);
+            result = null;
+            try {
+                result = findSpot(order, credentials);
+            } catch (Exception lookup) {
+                log.warn("[Spot] Lookup of order {} failed: {}", order.getClientOrderId(), lookup.getMessage());
+            }
+            if (result == null || !FuturesCloseService.TERMINAL.contains(result.getString("status"))) {
+                order.setErrorMsg("下单结果待确认");
+                claimResult(order);
+                alertUnconfirmedSpot(order);
+                return;
+            }
+        }
+        finishSpot(order, result, strategy);
+    }
+
+    private JSONObject findSpot(Order order, String[] credentials) {
+        return binanceTradeClient.findOrderByClientId(credentials[0], credentials[1], order.getSymbol(),
+                order.getClientOrderId());
+    }
+
+    /** 按交易所返回的订单处理；order 在库里仍是 SUBMITTED */
+    private void finishSpot(Order order, JSONObject remote, Strategy strategy) {
+        if (remote.getString("orderId") != null) order.setExchangeOrderId(remote.getString("orderId"));
+        String status = remote.getString("status");
+        if (!FuturesCloseService.TERMINAL.contains(status)) {
+            claimResult(order);
+            return;
+        }
+        BigDecimal executed = remote.getBigDecimal("executedQty");
+        if (executed == null || executed.signum() <= 0) {
+            order.setStatus("REJECTED".equals(status) ? OrderStatus.REJECTED : OrderStatus.CANCELLED);
+            order.setErrorMsg("Exchange status: " + status);
+            if (claimResult(order)) {
+                unconfirmedAlerted.remove(order.getId());
+                alertSpotSellFailed(order);
+                compositeTradeNotifier.notifyOrderFilled(order);
+            }
+            return;
+        }
+        try {
+            bookSpot(order, remote, executed, strategy);
+        } catch (RuntimeException e) {
+            log.error("[Spot] Booking of order {} failed, will reconcile again: {}",
+                    order.getClientOrderId(), e.getMessage(), e);
+            order.setStatus(OrderStatus.SUBMITTED);
+            alertBookingFailed(order, order.getSide() == OrderSide.BUY
+                    ? "本地暂无持仓和止损" : "本地持仓没有减少");
+        }
+    }
+
+    private void bookSpot(Order order, JSONObject remote, BigDecimal executed, Strategy strategy) {
+        // 网络请求全部在入账事务之前
+        JSONArray trades = remote.getJSONArray("fills");
+        if (!SpotFills.covers(trades, executed)) trades = fetchSpotTrades(order, executed);
+        BigDecimal step = spotStepSize(order.getSymbol());
+        BigDecimal quote = remote.getBigDecimal("cummulativeQuoteQty");
+        BigDecimal price = quote != null && quote.signum() > 0
+                ? quote.divide(executed, 10, RoundingMode.HALF_UP) : order.getPrice();
+        if (price == null || price.signum() <= 0) {
+            price = binanceTradeClient.getTickerPrice(order.getSymbol());
+        }
+
+        BigDecimal quantity = executed;
+        // 标的币手续费折算值：已体现在数量里，记在订单上但不再从盈亏里扣
+        BigDecimal baseFeeValue = BigDecimal.ZERO;
+        if (order.getSide() == OrderSide.BUY) {
+            if (trades != null) {
+                BigDecimal baseFee = SpotFills.baseCommission(trades, SpotFills.pair(order.getSymbol()).base());
+                quantity = executed.subtract(baseFee);
+                baseFeeValue = baseFee.multiply(price).setScale(10, RoundingMode.HALF_UP);
+            } else {
+                quantity = executed.multiply(BigDecimal.ONE.subtract(SPOT_FALLBACK_FEE_RATE));
+            }
+            quantity = floorToStep(quantity, step);
+        } else if (!order.isPartialClose() && step != null
+                && executed.compareTo(floorToStep(order.getQuantity(), step)) >= 0) {
+            // 全平单完全成交：不足一个步长的零头卖不出去，一并平掉
+            Position position = spotPosition(order);
+            if (position != null && position.getQuantity().subtract(executed).compareTo(step) < 0) {
+                quantity = position.getQuantity();
+            }
+        }
+
+        order.setStatus(quantity.signum() > 0 ? OrderStatus.FILLED : OrderStatus.CANCELLED);
+        order.setFilledQuantity(quantity);
+        order.setFilledPrice(price);
+        order.setFee(baseFeeValue);
+        order.setBookedQuantity(executed);
+        order.setErrorMsg(null);
+
+        boolean settled = settlement.settle(order, () -> {
+            Position before = spotPosition(order);
+            positionManagementService.updatePosition(order);
+            if (order.getSide() == OrderSide.BUY) {
+                if (strategy != null) setStopLossTakeProfit(order, strategy);
+                Position position = spotPosition(order);
+                return position == null ? null : position.getId();
+            }
+            if (before == null) return null;
+            if (order.getTakeProfitStage() != null) applyBreakevenIfConfigured(before, order.getTakeProfitStage());
+            return before.getId();
+        });
+        if (!settled) return;
+        unconfirmedAlerted.remove(order.getId());
+        Long soldFrom = order.getSide() == OrderSide.SELL ? order.getFeePositionId() : null;
+        if (soldFrom != null) {
+            spotSellAlerted.remove(soldFrom);
+            lastAutoSellAt.remove(soldFrom);
+        }
+        if (order.getStatus() == OrderStatus.FILLED) bookSpotFee(order, trades);
+        compositeTradeNotifier.notifyOrderFilled(order);
+    }
+
+    private Position spotPosition(Order order) {
+        return positionManagementService.findOpenPosition(order.getStrategyId(), order.getAccountId(),
+                order.getExchange(), order.getSymbol());
+    }
+
+    private BigDecimal spotStepSize(String symbol) {
+        try {
+            BigDecimal step = binanceTradeClient.getStepSize(symbol.replace("-", "").toUpperCase());
+            return step != null && step.signum() > 0 ? step : null;
+        } catch (Exception e) {
+            log.warn("[Spot] Cannot get stepSize for {}: {}", symbol, e.getMessage());
+            return null;
+        }
+    }
+
+    private static BigDecimal floorToStep(BigDecimal quantity, BigDecimal step) {
+        return step == null ? quantity
+                : quantity.divide(step, 0, RoundingMode.DOWN).multiply(step).stripTrailingZeros();
+    }
+
+    /** 成交明细；取不到或不完整返回 null */
+    private JSONArray fetchSpotTrades(Order order, BigDecimal executed) {
+        if (order.getExchangeOrderId() == null) return null;
+        try {
+            String[] credentials = accountService.getDecryptedCredentials(order.getAccountId());
+            JSONArray trades = binanceTradeClient.getMyTrades(credentials[0], credentials[1],
+                    order.getSymbol(), order.getExchangeOrderId());
+            return SpotFills.covers(trades, executed) ? trades : null;
+        } catch (Exception e) {
+            log.warn("[Spot] Failed to fetch trades for order {}: {}", order.getClientOrderId(), e.getMessage());
+            return null;
+        }
+    }
+
+    /** 把非标的币手续费记进盈亏；明细或 BNB 价格取不到时保留 fee_pending，由轮询重试 */
+    private void bookSpotFee(Order order, JSONArray known) {
+        try {
+            BigDecimal executed = order.getBookedQuantity();
+            JSONArray trades = SpotFills.covers(known, executed) ? known : fetchSpotTrades(order, executed);
+            if (trades == null) {
+                order.setFeePending(true);
+                return;
+            }
+            BigDecimal other = SpotFills.quoteCommission(trades, SpotFills.pair(order.getSymbol()),
+                    binanceTradeClient::getTickerPrice,
+                    value -> tradeFeeService.estimate(order.getStrategyId(), value, BigDecimal.ONE));
+            BigDecimal recorded = order.getFee() == null ? BigDecimal.ZERO : order.getFee();
+            settlement.applyFee(order, new TradeFeeService.LiveFill(recorded.add(other), null));
+        } catch (Exception e) {
+            order.setFeePending(true);
+            log.error("[Fee] Failed to book fee for order {}: {}", order.getId(), e.getMessage(), e);
+        }
+    }
+
+    private void alertUnconfirmedSpot(Order order) {
+        if (order.getSide() == OrderSide.BUY) {
+            alertUnconfirmedOpen(order);
+            return;
+        }
+        alertOnce(order, "CLOSE_UNCONFIRMED", "卖出单结果暂时无法确认，系统会继续查单，期间不再发新的卖单。请在币安核对 "
+                + order.getSymbol() + "，订单号 " + order.getClientOrderId());
+    }
+
+    /**
+     * 核实一张结果未知的现货单。供定时任务和手动同步调用：买单拿策略锁，卖单拿持仓锁。
+     */
+    public void reconcileSpotOrder(Order order) {
+        ReentrantLock lock;
+        if (order.getSide() == OrderSide.BUY) {
+            lock = getLockForStrategy(order.getStrategyId());
+            lock.lock();
+        } else {
+            Position position = spotPosition(order);
+            lock = position == null ? null : positionCloseLock(position.getId());
+            // 正在下单或平仓中，下一轮再查
+            if (lock != null && !lock.tryLock()) return;
+        }
+        try {
+            Order fresh = orderMapper.selectById(order.getId());
+            if (fresh != null && fresh.getStatus() == OrderStatus.SUBMITTED) {
+                reconcileSpotLocked(fresh);
+            }
+        } finally {
+            if (lock != null) lock.unlock();
+        }
+    }
+
+    private void reconcileSpotLocked(Order order) {
+        JSONObject remote;
+        try {
+            String[] credentials = accountService.getDecryptedCredentials(order.getAccountId());
+            remote = findSpot(order, credentials);
+            if (remote == null) {
+                // 刚发出的订单查不到不能说明不存在
+                LocalDateTime since = order.getUpdateTime() != null ? order.getUpdateTime() : order.getCreateTime();
+                if (since != null && Duration.between(since, LocalDateTime.now(ZoneOffset.UTC)).toMillis()
+                        < OPEN_NOT_FOUND_AFTER_MS) {
+                    return;
+                }
+                futuresCloseService.sleep(1000);
+                remote = findSpot(order, credentials);
+                if (remote == null) {
+                    reject(order, "交易所不存在该订单，未成交");
+                    if (claimResult(order)) {
+                        unconfirmedAlerted.remove(order.getId());
+                        alertSpotSellFailed(order);
+                    }
+                    return;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        } catch (Exception e) {
+            log.warn("[Spot] Lookup of order {} failed: {}", order.getClientOrderId(), e.getMessage());
+            alertUnconfirmedSpot(order);
+            return;
+        }
+        Strategy strategy = order.getSide() == OrderSide.BUY && order.getStrategyId() != null
+                ? strategyRefMapper.selectById(order.getStrategyId()) : null;
+        finishSpot(order, remote, strategy);
+    }
+
+    private LambdaQueryWrapper<Order> unconfirmedSpot(Long strategyId, OrderSide side) {
+        return new LambdaQueryWrapper<Order>()
+                .eq(Order::getStrategyId, strategyId)
+                .eq(Order::getSide, side)
+                .eq(Order::getStatus, OrderStatus.SUBMITTED)
+                .eq(Order::getTradeMode, ExecutionMode.LIVE)
+                .likeRight(Order::getClientOrderId, SPOT_ORDER_PREFIX)
+                .eq(Order::getDeleted, 0);
+    }
+
+    /** 策略是否还有未确认的现货买单；有则先核实一次。须持有策略锁 */
+    private boolean hasUnconfirmedSpotBuy(Long strategyId) {
+        List<Order> pending = orderMapper.selectList(unconfirmedSpot(strategyId, OrderSide.BUY));
+        if (pending.isEmpty()) return false;
+        pending.forEach(this::reconcileSpotLocked);
+        return !orderMapper.selectList(unconfirmedSpot(strategyId, OrderSide.BUY)).isEmpty();
+    }
+
+    /**
+     * 现货下卖单前的检查（须持有 per-position 锁）：先核实结果未知的旧卖单，再刷新持仓数量。
+     *
+     * @return false 表示不应下单：持仓已平，或仍有卖单结果未知
+     */
+    private boolean prepareLiveSpotClose(Position position) {
+        LambdaQueryWrapper<Order> query = unconfirmedSpot(position.getStrategyId(), OrderSide.SELL)
+                .eq(Order::getAccountId, position.getAccountId())
+                .eq(Order::getSymbol, position.getSymbol());
+        List<Order> pending = orderMapper.selectList(query);
+        if (!pending.isEmpty()) {
+            pending.forEach(this::reconcileSpotLocked);
+            if (!orderMapper.selectList(query).isEmpty()) {
+                log.warn("[Spot] Position {} has an unresolved sell order, not placing another", position.getId());
+                return false;
+            }
+        }
+        Position fresh = positionManagementService.getById(position.getId());
+        if (fresh == null || fresh.getStatus() != PositionStatus.OPEN) {
+            log.info("[Spot] Position {} already closed", position.getId());
+            spotSellAlerted.remove(position.getId());
+            lastAutoSellAt.remove(position.getId());
+            return false;
+        }
+        position.setQuantity(fresh.getQuantity());
+        return true;
+    }
+
+    /**
+     * 自动卖单没有成交时，同一现货持仓至少隔 10 秒再试，避免交易所一直拒绝时每次扫描都下一单。
+     * 成交后清除计时，分批止盈之后的止损不受影响。须持有 per-position 锁。
+     *
+     * @return true 表示现在可以下单（并记下时间）
+     */
+    private boolean claimAutoSell(Long positionId) {
+        long now = clock.getAsLong();
+        Long last = lastAutoSellAt.get(positionId);
+        if (last != null && now - last < MIN_AUTO_SELL_GAP_MS) return false;
+        lastAutoSellAt.put(positionId, now);
+        return true;
+    }
+
+    /** 卖单确定没有成交：持仓仍开着，每个持仓提醒一次。提醒出错不影响调用方 */
+    private void alertSpotSellFailed(Order order) {
+        if (order.getSide() != OrderSide.SELL) return;
+        Long positionId = null;
+        try {
+            Position position = spotPosition(order);
+            if (position == null || !spotSellAlerted.add(position.getId())) return;
+            positionId = position.getId();
+            Strategy strategy = strategyRefMapper.selectById(order.getStrategyId());
+            if (strategy != null) order.setCreateBy(strategy.getCreateBy());
+            compositeTradeNotifier.notifyCloseFailureAsync(order, "SPOT_SELL_FAILED",
+                    "卖出单没有成交，持仓仍未平仓，止损/平仓还没有完成。原因: " + order.getErrorMsg()
+                            + "。请到币安核对 " + order.getSymbol() + " 的余额和挂单");
+        } catch (Exception e) {
+            log.warn("[Spot] 卖出失败提醒发送失败: {}", e.getMessage());
+            if (positionId != null) spotSellAlerted.remove(positionId);
+        }
+    }
+
+    private static void throwIfNotSold(Order order) {
+        if (order.getStatus() == OrderStatus.REJECTED || order.getStatus() == OrderStatus.CANCELLED) {
+            throw new BizException(GlobalError.TRADE_API_ERROR, "卖出未成交: " + order.getErrorMsg());
+        }
+    }
+
+    private void confirmSpotSell(Order order, Strategy strategy) {
+        Position position = spotPosition(order);
+        if (position == null) {
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(), "没有对应的持仓，请拒绝该订单");
+        }
+        ReentrantLock lock = positionCloseLock(position.getId());
+        lock.lock();
+        try {
+            if (!prepareLiveSpotClose(position)) {
+                throw new BizException(GlobalError.PARAM_ERROR.getCode(), "持仓已平或还有结果未确认的卖单，暂不能下单");
+            }
+            // 挂起期间持仓可能已部分卖出
+            order.setQuantity(order.getQuantity().min(position.getQuantity()));
+            submitConfirmed(order, strategy);
+            throwIfNotSold(order);
+        } finally {
+            lock.unlock();
+        }
+    }
+
     // ─── 合约实盘平仓结算 ─────────────────────────────────
 
     /** 平仓结果落库：订单终态与持仓、止盈阶段、保本上移同一事务 */
@@ -1485,7 +1940,7 @@ public class TradeExecutionService {
     }
 
     /**
-     * 实盘执行（根据 marketType 路由到现货或合约）。
+     * 合约实盘执行（现货实盘走 {@link #executeSpotOrder}）。
      * <p>
      * 合约 reduceOnly 平仓单走 {@link FuturesCloseService#execute}：具备"先异步告警 →
      * 查询 Binance 实际仓位 → 按剩余量重试" 的能力，避免网络抖动 / 部分成交 / 静默失败
@@ -1498,76 +1953,10 @@ public class TradeExecutionService {
         String apiSecret = credentials[1];
 
         MarketType marketType = order.getMarketType();
-        if (marketType != null && marketType.isFutures()) {
-            if (order.isReduceOnly()) {
-                futuresCloseService.execute(order, apiKey, apiSecret);
-            } else {
-                executeLiveFutures(order, apiKey, apiSecret, marketType);
-            }
+        if (order.isReduceOnly()) {
+            futuresCloseService.execute(order, apiKey, apiSecret);
         } else {
-            executeLiveSpot(order, apiKey, apiSecret);
-        }
-    }
-
-    /**
-     * 现货实盘执行
-     */
-    private void executeLiveSpot(Order order, String apiKey, String apiSecret) {
-        JSONObject result = binanceTradeClient.placeOrder(
-                apiKey, apiSecret,
-                order.getSymbol(),
-                order.getSide().name(),
-                order.getOrderType().name(),
-                order.getQuantity(),
-                order.getPrice()
-        );
-
-        order.setExchangeOrderId(result.getString("orderId"));
-        String status = result.getString("status");
-
-        if ("FILLED".equals(status)) {
-            order.setStatus(OrderStatus.FILLED);
-            BigDecimal executedQty  = result.getBigDecimal("executedQty");
-            BigDecimal cummQuoteQty = result.getBigDecimal("cummulativeQuoteQty");
-
-            if (executedQty != null && executedQty.compareTo(BigDecimal.ZERO) > 0) {
-                order.setFilledPrice(cummQuoteQty.divide(executedQty, 10, RoundingMode.HALF_UP));
-            }
-
-            BigDecimal totalFee = BigDecimal.ZERO;
-            boolean feeInBaseAsset = false;
-            JSONArray fills = result.getJSONArray("fills");
-            if (fills != null && !fills.isEmpty()) {
-                String baseAsset = extractBaseAsset(order.getSymbol());
-                for (int j = 0; j < fills.size(); j++) {
-                    JSONObject fill = fills.getJSONObject(j);
-                    BigDecimal commission = fill.getBigDecimal("commission");
-                    String commissionAsset = fill.getString("commissionAsset");
-                    if (commission != null) {
-                        totalFee = totalFee.add(commission);
-                        if (baseAsset != null && baseAsset.equalsIgnoreCase(commissionAsset)) {
-                            feeInBaseAsset = true;
-                        }
-                    }
-                }
-            }
-            order.setFee(totalFee);
-
-            if (order.getSide() == OrderSide.BUY && feeInBaseAsset) {
-                order.setFilledQuantity(executedQty.subtract(totalFee));
-                log.info("[Spot Live] BUY fee deducted: executedQty={}, fee={}, actualQty={}",
-                        executedQty, totalFee, order.getFilledQuantity());
-            } else {
-                order.setFilledQuantity(executedQty);
-            }
-        } else if ("PARTIALLY_FILLED".equals(status)) {
-            order.setStatus(OrderStatus.PARTIALLY_FILLED);
-            order.setFilledQuantity(result.getBigDecimal("executedQty"));
-        } else if ("NEW".equals(status)) {
-            order.setStatus(OrderStatus.SUBMITTED);
-        } else {
-            order.setStatus(OrderStatus.REJECTED);
-            order.setErrorMsg("Exchange status: " + status);
+            executeLiveFutures(order, apiKey, apiSecret, marketType);
         }
     }
 
@@ -1958,6 +2347,7 @@ public class TradeExecutionService {
         // 平仓订单不做滑点转限价：reduceOnly 合约平仓，或无信号价格的平仓单
         // 始终保持 MARKET 单，确保立即成交，避免限价单未成交导致仓位无法平掉
         if (order.isReduceOnly()
+                || (isLiveSpot(order) && order.getSide() == OrderSide.SELL)
                 || order.getPrice() == null
                 || order.getPrice().compareTo(BigDecimal.ZERO) <= 0) {
             log.debug("[Slippage] Close order detected, skipping LIMIT conversion for {} {}",
@@ -2847,18 +3237,5 @@ public class TradeExecutionService {
             if (upper.endsWith(quote)) return quote;
         }
         return "USDT";
-    }
-
-    private String extractBaseAsset(String symbol) {
-        if (symbol == null) return null;
-        int idx = symbol.indexOf('-');
-        if (idx > 0) return symbol.substring(0, idx).toUpperCase();
-        String upper = symbol.toUpperCase();
-        for (String quote : new String[]{"USDT", "BUSD", "USDC", "BTC", "ETH", "BNB"}) {
-            if (upper.endsWith(quote) && upper.length() > quote.length()) {
-                return upper.substring(0, upper.length() - quote.length());
-            }
-        }
-        return upper;
     }
 }

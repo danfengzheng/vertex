@@ -302,8 +302,9 @@ public class StrategyServiceImpl implements IStrategyService {
         if (!changed) return;
         IPositionService service = positionService.getIfAvailable();
         boolean hasPosition = service != null && service.hasOpenPosition(current.getId());
-        // 未确认订单只拦 TARGET；SIGNAL 改账户/交易对/类型只按 open position 限制（保持原样）
-        boolean hasUnconfirmed = StrategyType.isTarget(current.getStrategyType()) && hasUnconfirmedOrder(current.getId());
+        // TARGET 拦所有未确认订单；SIGNAL 除持仓外只拦未确认的现货实盘单
+        boolean hasUnconfirmed = StrategyType.isTarget(current.getStrategyType())
+                ? hasUnconfirmedOrder(current.getId()) : hasUnconfirmedSpotOrder(current.getId());
         if (hasPosition || hasUnconfirmed) {
             if (typeChanged) {
                 throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION.getCode(),
@@ -331,6 +332,17 @@ public class StrategyServiceImpl implements IStrategyService {
         return orders != null && orders > 0;
     }
 
+    /** 带 vxs 订单号的现货实盘单；更早的现货单没有订单号、无法核实，不拦 */
+    private boolean hasUnconfirmedSpotOrder(Long strategyId) {
+        Long orders = orderRefMapper.selectCount(new LambdaQueryWrapper<com.vertex.model.entity.trading.Order>()
+                .eq(com.vertex.model.entity.trading.Order::getStrategyId, strategyId)
+                .eq(com.vertex.model.entity.trading.Order::getStatus, com.vertex.model.entity.trading.OrderStatus.SUBMITTED)
+                .eq(com.vertex.model.entity.trading.Order::getTradeMode, ExecutionMode.LIVE)
+                .likeRight(com.vertex.model.entity.trading.Order::getClientOrderId, "vxs")
+                .eq(com.vertex.model.entity.trading.Order::getDeleted, 0));
+        return orders != null && orders > 0;
+    }
+
     /** DTO 字段为 null 表示不修改 */
     private static boolean isChanged(Object current, Object updated) {
         return updated != null && !updated.equals(current);
@@ -352,6 +364,9 @@ public class StrategyServiceImpl implements IStrategyService {
         } else if (hasUnconfirmedContractOrder(id)) {
             throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION.getCode(),
                     "策略有未确认的实盘合约订单，成交入账时需要按策略设置止损，暂不能删除");
+        } else if (hasUnconfirmedSpotOrder(id)) {
+            throw new BizException(GlobalError.STRATEGY_HAS_OPEN_POSITION.getCode(),
+                    "策略有未确认的现货实盘订单，暂不能删除");
         }
         // 软删除前先重命名，释放 uk_name(name, deleted) 中的名称占用。
         // 若不重命名：create → delete → create(同名) → delete(同名) 时，

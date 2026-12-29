@@ -70,6 +70,9 @@ public final class FakeBinance implements Interceptor {
 
     public static final BigDecimal STEP = new BigDecimal("0.001");
 
+    /** 现货部分（/api/v3/），状态独立于合约 */
+    public final FakeSpot spot = new FakeSpot(this);
+
     public final List<Call> calls = new ArrayList<>();
     public final List<FakeOrder> orders = new ArrayList<>();
     private final Map<String, BigDecimal> legs = new HashMap<>();
@@ -210,6 +213,10 @@ public final class FakeBinance implements Interceptor {
     private synchronized Reply handle(Call call) throws IOException {
         String path = call.path();
         Map<String, String> p = call.params();
+        if (path.startsWith("/api/v3/") && !path.endsWith("/exchangeInfo")) {
+            FakeSpot.Result result = spot.handle(call);
+            return new Reply(result.code(), result.body());
+        }
         if (path.endsWith("/positionSide/dual")) {
             if (modeQueryFails) throw new SocketTimeoutException("mode query");
             return Reply.ok(new JSONObject().fluentPut("dualSidePosition", hedge));

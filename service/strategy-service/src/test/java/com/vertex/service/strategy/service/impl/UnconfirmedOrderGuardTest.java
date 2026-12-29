@@ -142,4 +142,28 @@ class UnconfirmedOrderGuardTest {
         service.update(same);
         assertEquals("x", strategies.selectById(8L).getDescription());
     }
+
+    /** 带 vxs 订单号的现货单能核实，未确认期间策略不能删除、不能改账户和交易对 */
+    @org.junit.jupiter.api.Test
+    void unconfirmedTrackedSpotOrderLocksTheStrategy() {
+        strategy(StrategyType.SIGNAL);
+        order(OrderStatus.SUBMITTED, ExecutionMode.LIVE, MarketType.SPOT);
+        h.jdbc.update("UPDATE trd_order SET client_order_id = 'vxs1'");
+
+        BizException e = assertThrows(BizException.class, () -> service.delete(8L));
+        assertTrue(e.getMessage().contains("未确认的现货实盘订单"), e.getMessage());
+        StrategyUpdateDTO symbol = update();
+        symbol.setSymbol("BTCUSDT");
+        StrategyUpdateDTO account = update();
+        account.setAccountId(99L);
+        for (StrategyUpdateDTO dto : List.of(symbol, account)) {
+            assertThrows(BizException.class, () -> service.update(dto));
+        }
+        assertEquals("ETHUSDT", strategies.selectById(8L).getSymbol());
+        assertEquals(LiveHarness.ACCOUNT_ID, strategies.selectById(8L).getAccountId());
+
+        h.jdbc.update("UPDATE trd_order SET status = 'CANCELLED'");
+        service.delete(8L);
+        assertNull(strategies.selectById(8L));
+    }
 }

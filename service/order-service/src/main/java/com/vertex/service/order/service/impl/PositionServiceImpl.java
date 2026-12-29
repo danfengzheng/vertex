@@ -106,10 +106,10 @@ public class PositionServiceImpl implements IPositionService {
             throw new BizException(GlobalError.POSITION_ALREADY_CLOSED);
         }
 
-        // 统一走 executeClose：
+        // 与自动平仓同一套逻辑，现货实盘卖单不限频且失败时返回原因：
         // - LIVE 模式：向交易所提交 MARKET SELL，按实际成交更新本地持仓（含手续费扣减）
         // - PAPER 模式：直接按当前市价更新本地持仓记录
-        tradeExecutionService.executeClose(position);
+        tradeExecutionService.executeManualClose(position);
     }
 
     @Override

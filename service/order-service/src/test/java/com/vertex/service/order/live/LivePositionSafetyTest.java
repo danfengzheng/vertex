@@ -1,14 +1,11 @@
 package com.vertex.service.order.live;
 
-import com.alibaba.fastjson2.JSONArray;
-import com.alibaba.fastjson2.JSONObject;
 import com.vertex.common.core.exception.BizException;
 import com.vertex.model.dto.trading.OrderCreateDTO;
 import com.vertex.model.entity.quote.KLine;
 import com.vertex.model.entity.strategy.SignalType;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.trading.*;
-import com.vertex.service.order.client.BinanceTradeClient;
 import com.vertex.service.order.mapper.StrategyRefMapper;
 import com.vertex.service.order.service.impl.OrderServiceImpl;
 import com.vertex.service.order.support.FakeBinance.Kind;
@@ -17,7 +14,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.Collections;
@@ -25,8 +21,6 @@ import java.util.List;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.*;
 
 /** 实盘持仓安全：杠杆设置、止损回退与告警、入账失败告警、手动确认、加仓杠杆、手动建单 */
 class LivePositionSafetyTest extends SignalTestBase {
@@ -292,7 +286,7 @@ class LivePositionSafetyTest extends SignalTestBase {
         assertEquals(posts, fake.orderPosts().size());
     }
 
-    /** 现货客户端整体替换为 mock，不发任何请求 */
+    /** 现货走假现货交易所 */
     @Test
     void spotBuyIsRefusedWhileAPositionIsOpen() {
         h.jdbc.update("UPDATE trd_exchange_account SET market_type = 'SPOT'");
@@ -301,12 +295,6 @@ class LivePositionSafetyTest extends SignalTestBase {
             s.setTradeQuantity(qty("0.1"));
         });
         manual(ExecutionMode.LIVE);
-        BinanceTradeClient spot = mock(BinanceTradeClient.class);
-        when(spot.getStepSize(any())).thenReturn(qty("0.0001"));
-        when(spot.placeOrder(any(), any(), any(), any(), any(), any(), any())).thenReturn(new JSONObject()
-                .fluentPut("orderId", "1").fluentPut("status", "FILLED").fluentPut("executedQty", "0.1")
-                .fluentPut("cummulativeQuoteQty", "300").fluentPut("fills", new JSONArray()));
-        ReflectionTestUtils.setField(trades(), "binanceTradeClient", spot);
         buy();
         buy();
         List<Order> pending = orders();
@@ -314,7 +302,7 @@ class LivePositionSafetyTest extends SignalTestBase {
 
         assertRefused(pending.get(1));
 
-        verify(spot, times(1)).placeOrder(any(), any(), any(), any(), any(), any(), any());
+        assertEquals(1, fake.spot.orders.size());
     }
 
     // ─── 加仓后的杠杆显示 ───────────────────────────────────

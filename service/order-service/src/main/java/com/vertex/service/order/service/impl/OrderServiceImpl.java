@@ -67,7 +67,8 @@ public class OrderServiceImpl implements IOrderService {
         // 开仓单（含 TARGET 加仓、挂着的限价单）同样不能只改本地状态，否则成交会漏记
         if (order.getStatus() == OrderStatus.SUBMITTED && order.getClientOrderId() != null
                 && (order.isReduceOnly() || order.getClientOrderId().startsWith("vxt")
-                || order.getClientOrderId().startsWith("vxo"))) {
+                || order.getClientOrderId().startsWith("vxo")
+                || order.getClientOrderId().startsWith("vxs"))) {
             throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
         }
         // 按读到的状态更新：期间订单被确认或成交时，不能再改成已取消

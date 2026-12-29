@@ -20,6 +20,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
@@ -142,6 +143,133 @@ public class BinanceTradeClient {
                 .build();
 
         return executeRequest(request, "placeOrder");
+    }
+
+    // ─── 策略现货单（带自定义订单号，可凭它查单）─────────────
+
+    /**
+     * 策略现货下单：带 newClientOrderId，限价单用 IOC（未成交部分由交易所立即取消），返回 FULL（含 fills）。
+     * 数量、价格对齐与 {@link #placeOrder} 相同。
+     *
+     * @throws BinanceFuturesClient.OrderNotSentException 请求没有发出
+     * @throws BizException 交易所明确拒单时信息以 "[-xxxx]" 开头；其余（超时、5xx、解析失败）结果不明
+     */
+    public JSONObject placeTrackedOrder(String apiKey, String apiSecret, String symbol, String side, String type,
+                                        BigDecimal quantity, BigDecimal price, String clientOrderId) {
+        Request request;
+        try {
+            String binanceSymbol = toBinanceSymbol(symbol);
+            BigDecimal alignedQty = alignToStepSize(binanceSymbol, quantity);
+            if (alignedQty.signum() <= 0) {
+                throw new BinanceFuturesClient.OrderNotSentException("数量低于最小下单步长: " + quantity.toPlainString());
+            }
+            StringBuilder params = new StringBuilder();
+            params.append("symbol=").append(binanceSymbol);
+            params.append("&side=").append(side);
+            params.append("&type=").append(type);
+            params.append("&quantity=").append(alignedQty.stripTrailingZeros().toPlainString());
+            if ("LIMIT".equals(type)) {
+                params.append("&timeInForce=IOC");
+                params.append("&price=").append(alignToTickSize(binanceSymbol, price).stripTrailingZeros().toPlainString());
+            }
+            params.append("&newClientOrderId=").append(clientOrderId);
+            params.append("&newOrderRespType=FULL");
+            String body = signed(params, apiSecret);
+            request = new Request.Builder()
+                    .url(properties.getBinance().getApiUrl() + "/api/v3/order")
+                    .post(RequestBody.create(body, MediaType.parse("application/x-www-form-urlencoded")))
+                    .addHeader("X-MBX-APIKEY", apiKey)
+                    .build();
+        } catch (BinanceFuturesClient.OrderNotSentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BinanceFuturesClient.OrderNotSentException(e.getMessage());
+        }
+        try (Response response = httpClient.newCall(request).execute()) {
+            ResponseBody responseBody = response.body();
+            String bodyStr = responseBody != null ? responseBody.string() : "";
+            if (!response.isSuccessful()) {
+                log.error("[Binance Trade] placeOrder {} failed, code: {}, body: {}", clientOrderId, response.code(), bodyStr);
+                // 5xx 时订单状态未知，错误信息不能以错误码开头，避免被当成明确拒单
+                String message = extractBinanceMsg(bodyStr);
+                throw new BizException(GlobalError.TRADE_API_ERROR,
+                        response.code() >= 500 ? "HTTP " + response.code() + " " + message : message);
+            }
+            JSONObject result = JSON.parseObject(bodyStr);
+            if (result == null || result.getString("status") == null) {
+                throw new BizException(GlobalError.TRADE_API_ERROR, "无法解析下单响应");
+            }
+            return result;
+        } catch (BizException e) {
+            throw e;
+        } catch (Exception e) {
+            log.error("[Binance Trade] placeOrder {} error: {}", clientOrderId, e.getMessage(), e);
+            throw new BizException(GlobalError.TRADE_API_ERROR);
+        }
+    }
+
+    /** 按自定义订单号查单；交易所明确没有该订单时返回 null，查询失败抛异常 */
+    public JSONObject findOrderByClientId(String apiKey, String apiSecret, String symbol, String clientOrderId) {
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&origClientOrderId=").append(clientOrderId);
+        Request request = new Request.Builder()
+                .url(properties.getBinance().getApiUrl() + "/api/v3/order?" + signed(params, apiSecret))
+                .get()
+                .addHeader("X-MBX-APIKEY", apiKey)
+                .build();
+        try {
+            return executeRequest(request, "findOrder");
+        } catch (BizException e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("[-2013]")) return null;
+            throw e;
+        }
+    }
+
+    /** 某笔订单的成交明细：qty / price / commission / commissionAsset；刚成交时可能暂时为空或不全 */
+    public JSONArray getMyTrades(String apiKey, String apiSecret, String symbol, String orderId) {
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&orderId=").append(orderId);
+        Request request = new Request.Builder()
+                .url(properties.getBinance().getApiUrl() + "/api/v3/myTrades?" + signed(params, apiSecret))
+                .get()
+                .addHeader("X-MBX-APIKEY", apiKey)
+                .build();
+        return JSON.parseArray(shortRequest(request, "getMyTrades"));
+    }
+
+    /** 现货最新价（公开接口），用于折算 BNB 手续费 */
+    public BigDecimal getTickerPrice(String symbol) {
+        Request request = new Request.Builder()
+                .url(properties.getBinance().getApiUrl() + "/api/v3/ticker/price?symbol=" + toBinanceSymbol(symbol))
+                .get().build();
+        return JSON.parseObject(shortRequest(request, "getTickerPrice")).getBigDecimal("price");
+    }
+
+    /** 记账类查询：整个请求最多 2 秒，失败由调用方稍后重试 */
+    private String shortRequest(Request request, String operation) {
+        OkHttpClient client = httpClient.newBuilder().callTimeout(Duration.ofSeconds(2)).build();
+        try (Response response = client.newCall(request).execute()) {
+            ResponseBody body = response.body();
+            String text = body != null ? body.string() : "";
+            if (!response.isSuccessful()) {
+                throw new BizException(GlobalError.TRADE_API_ERROR, extractBinanceMsg(text));
+            }
+            return text;
+        } catch (BizException e) {
+            throw e;
+        } catch (Exception e) {
+            log.warn("[Binance Trade] {} error: {}", operation, e.getMessage());
+            throw new BizException(GlobalError.TRADE_API_ERROR);
+        }
+    }
+
+    private String signed(StringBuilder params, String apiSecret) {
+        params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
+        params.append("&timestamp=").append(System.currentTimeMillis());
+        String signature = sign(params.toString(), apiSecret);
+        return params.append("&signature=").append(signature).toString();
     }
 
     /**
