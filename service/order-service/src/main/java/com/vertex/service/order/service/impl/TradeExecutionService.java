@@ -24,6 +24,8 @@ import com.vertex.service.quote.store.KLineStore;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
@@ -89,13 +91,6 @@ public class TradeExecutionService {
     private LiveTargetRebalanceService liveTargetRebalanceService;
 
     /**
-     * 合约账户参数缓存：key = accountId_symbol_marketType，避免重复调用 Binance 设置杠杆/保证金模式。
-     * 服务重启后缓存清空，第一次开仓时仍会同步一次，确保状态正确。
-     */
-    private final ConcurrentHashMap<String, Integer> leverageCache = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, MarginType> marginTypeCache = new ConcurrentHashMap<>();
-
-    /**
      * 同一策略的委托必须串行执行，防止并发导致重复开仓。
      */
     private final ConcurrentHashMap<Long, ReentrantLock> strategyLocks = new ConcurrentHashMap<>();
@@ -117,6 +112,10 @@ public class TradeExecutionService {
     private final ConcurrentHashMap<Long, Long> closeRecheckAfter = new ConcurrentHashMap<>();
     /** 已发过“开仓结果待确认”通知的订单 */
     private final java.util.Set<Long> unconfirmedAlerted = ConcurrentHashMap.newKeySet();
+    /** 已发过“无止损”通知的持仓 */
+    private final java.util.Set<Long> noStopAlerted = ConcurrentHashMap.newKeySet();
+    /** 已发过“入账失败”通知的订单 */
+    private final java.util.Set<Long> bookingFailedAlerted = ConcurrentHashMap.newKeySet();
     /** 开仓单发出不足这么久时，查不到不算不存在 */
     private static final long OPEN_NOT_FOUND_AFTER_MS = 10_000L;
     /** 增量价偏离订单均价超过这个比例视为不合理 */
@@ -812,6 +811,10 @@ public class TradeExecutionService {
                 throw new BizException(GlobalError.STRATEGY_NOT_FOUND.getCode(),
                         "订单所属策略已删除，无法设置止损止盈，不能开仓");
             }
+            if (isOpening(order) && positionManagementService.findOpenPosition(order.getStrategyId(),
+                    order.getAccountId(), order.getExchange(), order.getSymbol()) != null) {
+                throw new BizException(GlobalError.PARAM_ERROR.getCode(), "已有持仓，请先平仓或拒绝该订单");
+            }
             submitConfirmed(order, source);
         } finally {
             lock.unlock();
@@ -1052,18 +1055,34 @@ public class TradeExecutionService {
             order.setLeverage(strategy.getLeverage());
             order.setMarginType(strategy.getMarginType());
         }
-        boolean settled = settlement.settle(order, () -> {
-            positionManagementService.updatePosition(order);
-            if (strategy != null) {
-                setStopLossTakeProfit(order, strategy);
-            }
-            Position position = positionOf(order);
-            return position == null ? null : position.getId();
-        });
+        boolean filled = order.getStatus() == OrderStatus.FILLED;
+        boolean settled;
+        try {
+            settled = settlement.settle(order, () -> {
+                positionManagementService.updatePosition(order);
+                if (strategy != null) {
+                    setStopLossTakeProfit(order, strategy);
+                }
+                Position position = positionOf(order);
+                return position == null ? null : position.getId();
+            });
+        } catch (RuntimeException e) {
+            if (filled) alertBookingFailed(order, "本地暂无持仓和止损");
+            throw e;
+        }
         if (!settled) return;
         unconfirmedAlerted.remove(order.getId());
         bookPendingFee(order);
         if (notify) compositeTradeNotifier.notifyOrderFilled(order);
+    }
+
+    /** 交易所已成交但本地入账事务失败：每张订单告警一次，订单保持 SUBMITTED 继续重试 */
+    private void alertBookingFailed(Order order, String state) {
+        if (bookingFailedAlerted.add(order.getId())) {
+            compositeTradeNotifier.notifyCloseFailureAsync(order, "BOOKING_FAILED",
+                    "开仓单已在交易所成交，但本地入账失败，" + state + "。系统会继续重试，请在币安核对 "
+                            + order.getSymbol() + "，订单号 " + order.getClientOrderId());
+        }
     }
 
     /** 订单对应方向的 OPEN 持仓 */
@@ -1207,6 +1226,10 @@ public class TradeExecutionService {
         boolean done;
         try {
             done = settlement.bookIncrement(order, booked, () -> applyIncrement(order, increment, strategy));
+        } catch (RuntimeException e) {
+            alertBookingFailed(order, booked.signum() == 0 ? "本地暂无持仓和止损"
+                    : "本地只记了 " + booked.toPlainString() + "，其余没有计入持仓和止损");
+            throw e;
         } finally {
             if (lock != null) lock.unlock();
         }
@@ -1442,8 +1465,7 @@ public class TradeExecutionService {
 
     /**
      * 开仓前设置合约账户参数（杠杆 + 保证金模式）。
-     * 利用内存缓存避免对同一账户 + 标的重复调用 Binance API，
-     * 仅在首次或配置变更时实际发起请求。
+     * 每次开仓都设置：用户可能在币安 App 里改过，不能凭本地记录跳过。任何一步失败都不下单。
      */
     private void setupFuturesAccount(Order order, Strategy strategy) {
         String[] credentials = accountService.getDecryptedCredentials(order.getAccountId());
@@ -1451,28 +1473,12 @@ public class TradeExecutionService {
         int leverage = strategy.getLeverage() != null ? strategy.getLeverage() : 1;
         MarginType marginType = strategy.getMarginType() != null
                 ? strategy.getMarginType() : MarginType.ISOLATED;
-
-        String cacheKey = order.getAccountId() + "_" + order.getSymbol() + "_" + marketType.name();
-
         try {
-            // 杠杆：缓存命中且值未变则跳过
-            if (!Integer.valueOf(leverage).equals(leverageCache.get(cacheKey))) {
-                binanceFuturesClient.setLeverage(
-                        credentials[0], credentials[1], order.getSymbol(), leverage, marketType);
-                leverageCache.put(cacheKey, leverage);
-                log.info("[Futures] Leverage set: symbol={}, leverage={}", order.getSymbol(), leverage);
-            }
-            // 保证金模式：缓存命中且值未变则跳过
-            if (!marginType.equals(marginTypeCache.get(cacheKey))) {
-                binanceFuturesClient.setMarginType(
-                        credentials[0], credentials[1], order.getSymbol(), marginType, marketType);
-                marginTypeCache.put(cacheKey, marginType);
-                log.info("[Futures] MarginType set: symbol={}, marginType={}", order.getSymbol(), marginType);
-            }
+            binanceFuturesClient.setLeverage(
+                    credentials[0], credentials[1], order.getSymbol(), leverage, marketType);
+            binanceFuturesClient.setMarginType(
+                    credentials[0], credentials[1], order.getSymbol(), marginType, marketType);
         } catch (Exception e) {
-            // 清除缓存确保下次重试，并向上抛出阻止以错误参数开仓
-            leverageCache.remove(cacheKey);
-            marginTypeCache.remove(cacheKey);
             log.error("[Futures] Account setup failed for {}: {}", order.getSymbol(), e.getMessage(), e);
             throw new BizException(GlobalError.TRADE_API_ERROR);
         }
@@ -2054,6 +2060,8 @@ public class TradeExecutionService {
 
         BigDecimal basePrice = position.triggerBasePrice();
         boolean isShort = position.getSide() == PositionSide.SHORT;
+        boolean atrStopUnavailable = false;
+        boolean atrTpUnavailable = false;
 
         // ── 移动ATR止损：四参数联动，优先级最高 ──────────────
         KLineInterval effectiveAtrInterval = strategy.getAtrInterval() != null
@@ -2076,12 +2084,16 @@ public class TradeExecutionService {
                         atrValue, strategy.getInitialStopMultiplier(), position.getStopLoss());
             } else {
                 log.warn("[Trailing SL] Cannot compute ATR for {} {}", strategy.getExchange(), strategy.getSymbol());
+                atrStopUnavailable = true;
             }
             // 移动止损模式下止盈仍走正常逻辑
         } else if (hasAtrStop || hasAtrTp) {
             // ── 固定ATR止损/止盈 ──────────────────────────────
             BigDecimal atrValue = computeAtr(
                     strategy.getExchange(), strategy.getSymbol(), effectiveAtrInterval, 14);
+            boolean atrUnavailable = atrValue == null || atrValue.compareTo(BigDecimal.ZERO) <= 0;
+            atrStopUnavailable = hasAtrStop && atrUnavailable;
+            atrTpUnavailable = hasAtrTp && atrUnavailable;
 
             if (hasAtrStop && atrValue != null && atrValue.compareTo(BigDecimal.ZERO) > 0) {
                 BigDecimal atrOffset = atrValue.multiply(strategy.getAtrStopMultiplier());
@@ -2106,21 +2118,32 @@ public class TradeExecutionService {
             }
         }
 
-        // ── 非ATR路径：固定百分比止损 ────────────────────────
-        if (!hasTrailingStop && !hasAtrStop && hasPctStop) {
+        // ── 固定百分比止损：没配 ATR 止损，或 ATR 算不出来时回退 ──
+        // 回退只补空缺：已有止损价（限价单后续成交、页面重置）保持不变
+        boolean fallbackStop = atrStopUnavailable && position.getStopLoss() == null
+                && isPositive(strategy.getStopLossPct());
+        if ((!hasTrailingStop && !hasAtrStop && hasPctStop) || fallbackStop) {
             BigDecimal pct = strategy.getStopLossPct()
                     .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
             BigDecimal stopLoss = isShort
                     ? basePrice.multiply(BigDecimal.ONE.add(pct))
                     : basePrice.multiply(BigDecimal.ONE.subtract(pct));
             position.setStopLoss(stopLoss.setScale(8, RoundingMode.HALF_UP));
-            log.info("[Fixed SL] strategy={} side={} basePrice={} pct={}% stopLoss={}",
+            if (fallbackStop && hasTrailingStop) {
+                // 与正常开仓同样的起点，K 线恢复后由移动止损接管
+                position.setStopLossStage(StopLossStage.INITIAL);
+                position.setHighestPrice(basePrice);
+                position.setLowestPrice(basePrice);
+            }
+            log.info("[Fixed SL] strategy={} side={} basePrice={} pct={}% stopLoss={} atrFallback={}",
                     strategy.getName(), position.getSide(), basePrice,
-                    strategy.getStopLossPct(), position.getStopLoss());
+                    strategy.getStopLossPct(), position.getStopLoss(), fallbackStop);
         }
 
-        // ── 非ATR路径：固定百分比止盈（仅在未启用分阶段时生效）─────
-        if (!hasStagedTp && !hasAtrTp && hasPctTp) {
+        // ── 固定百分比止盈（仅在未启用分阶段时生效；ATR 止盈算不出来时回退）─────
+        boolean fallbackTp = atrTpUnavailable && position.getTakeProfit() == null
+                && isPositive(strategy.getTakeProfitPct());
+        if ((!hasStagedTp && !hasAtrTp && hasPctTp) || fallbackTp) {
             BigDecimal pct = strategy.getTakeProfitPct()
                     .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
             BigDecimal takeProfit = isShort
@@ -2162,6 +2185,47 @@ public class TradeExecutionService {
         }
 
         positionManagementService.updateStopLossTakeProfit(position);
+
+        boolean priceStopConfigured = hasTrailingStop || hasAtrStop || isPositive(strategy.getStopLossPct());
+        if (priceStopConfigured && position.getStopLoss() == null) {
+            alertNoStopLoss(order, strategy, position);
+        }
+    }
+
+    private static boolean isPositive(BigDecimal value) {
+        return value != null && value.signum() > 0;
+    }
+
+    /** 配了价格止损但持仓最终没有止损：每个持仓告警一次。入账事务回滚时不发 */
+    private void alertNoStopLoss(Order order, Strategy strategy, Position position) {
+        Order about = new Order();
+        about.setStrategyId(strategy.getId());
+        about.setAccountId(position.getAccountId());
+        about.setExchange(position.getExchange());
+        about.setSymbol(position.getSymbol());
+        about.setSide(order.getSide());
+        about.setQuantity(position.getQuantity());
+        about.setCreateBy(strategy.getCreateBy());
+        String message = "策略 [" + strategy.getName() + "] " + position.getSymbol() + " "
+                + position.getSide() + " 持仓没有止损（取不到 ATR，且没有可回退的百分比止损），需要人工处理";
+        Runnable send = () -> {
+            if (!noStopAlerted.add(position.getId())) return;
+            try {
+                compositeTradeNotifier.notifyCloseFailureAsync(about, "NO_STOP_LOSS", message);
+            } catch (Exception e) {
+                log.warn("[SL] 无止损告警发送失败: {}", e.getMessage());
+            }
+        };
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            send.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                send.run();
+            }
+        });
     }
 
     /**

@@ -35,6 +35,10 @@ public class OrderServiceImpl implements IOrderService {
 
     @Override
     public Long create(OrderCreateDTO dto) {
+        // 这里建出的订单没有策略和市场类型，确认后会按现货下单
+        if (dto.getExecutionMode() == ExecutionMode.LIVE) {
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(), "不支持直接创建实盘订单");
+        }
         Order order = new Order();
         order.setAccountId(dto.getAccountId());
         order.setExchange(dto.getExchange());

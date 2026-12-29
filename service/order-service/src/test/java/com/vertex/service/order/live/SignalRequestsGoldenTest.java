@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * SIGNAL 实盘开平仓发给交易所的请求，与改动前（提交 b38f7ab）逐字节相同（时间戳、签名、订单号除外）。
  * 基准文件由同一个测试在 b38f7ab 的代码上生成（环境变量 WRITE_GOLDEN=输出路径），因此只使用两个版本都有的接口。
+ * 之后的有意改动：合约每次开仓前都设置杠杆和保证金模式（不再缓存），基准里相应多出这两个请求，其余行未变。
  */
 class SignalRequestsGoldenTest {
 

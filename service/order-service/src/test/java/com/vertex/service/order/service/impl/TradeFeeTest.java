@@ -161,7 +161,7 @@ class TradeFeeTest {
         o.setMarketType(MarketType.USDM);
         o.setStatus(OrderStatus.PENDING);
         when(orderMapper.selectById(5L)).thenReturn(o);
-        when(positionMapper.selectOne(any())).thenReturn(null, position);
+        when(positionMapper.selectOne(any())).thenReturn(null, null, position);   // 人工确认多查一次已有持仓
         when(futures.placeOrder(any(), any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any()))
                 .thenReturn(JSONObject.of("orderId", "99", "status", "FILLED",
                         "executedQty", "10", "avgPrice", "1500"));

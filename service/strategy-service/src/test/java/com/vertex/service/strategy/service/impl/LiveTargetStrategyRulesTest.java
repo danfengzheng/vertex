@@ -163,18 +163,6 @@ class LiveTargetStrategyRulesTest {
     }
 
     @Test
-    void signalStrategiesAreUnaffectedWithoutALiveTarget() {
-        signal(8, true);
-        Strategy other = signal(9, false);
-        other.setLeverage(5);
-        strategies.updateById(other);
-        h.fake.hedge = false;
-        service.enable(9L);
-        service.setAutoTrade(9L, 1);
-        assertEquals(1, stored(9).getEnabled());
-    }
-
-    @Test
     void updatingAnEnabledLiveTargetCannotBypassEnableChecks() {
         signal(8, true);
         target(7, false);
@@ -308,5 +296,173 @@ class LiveTargetStrategyRulesTest {
         assertEquals(ExecutionMode.PAPER, copy.getExecutionMode());
         assertEquals(0, copy.getEnabled());
         assertEquals(CapitalBase.EQUITY, copy.getCapitalBase());
+    }
+
+    // ─── 同账户同交易对的实盘策略冲突（含两个 SIGNAL） ─────────────
+
+    /** 持仓模式查询是这项检查唯一会发给交易所的请求 */
+    private void assertNoModeQuery() {
+        assertTrue(h.fake.callsTo("/positionSide/dual").isEmpty());
+    }
+
+    private Strategy signal(long id, boolean enabled, java.util.function.Consumer<Strategy> change) {
+        Strategy s = signal(id, enabled);
+        change.accept(s);
+        strategies.updateById(s);
+        return s;
+    }
+
+    private void assertRejected(long id, String... parts) {
+        for (org.junit.jupiter.api.function.Executable action : List.<org.junit.jupiter.api.function.Executable>of(
+                () -> service.enable(id), () -> service.setAutoTrade(id, 1))) {
+            String message = message(action);
+            for (String part : parts) assertTrue(message.contains(part), message);
+        }
+        assertEquals(0, stored(id).getEnabled());
+        assertEquals(0, stored(id).getAutoTrade());
+    }
+
+    @Test
+    void signalsWithDifferentLeverageCannotBothRun() {
+        signal(8, true);
+        signal(9, false, s -> s.setLeverage(5));
+        assertRejected(9, "fast-8", "杠杆 5", "杠杆 2", "一致");
+    }
+
+    @Test
+    void signalsWithDifferentMarginModeCannotBothRun() {
+        signal(8, true);
+        signal(9, false, s -> s.setMarginType(MarginType.CROSS));
+        assertRejected(9, "fast-8", "全仓", "逐仓");
+    }
+
+    @Test
+    void twoSignalsNeedAHedgeModeAccount() {
+        signal(8, true);
+        signal(9, false);
+        h.fake.hedge = false;
+        assertRejected(9, "fast-8", "双向持仓");
+        h.fake.hedge = true;
+        h.fake.modeQueryFails = true;
+        assertRejected(9, "无法查询账户持仓模式");
+        h.fake.modeQueryFails = false;
+        service.enable(9L);
+        service.setAutoTrade(9L, 1);
+        assertEquals(1, stored(9).getEnabled());
+        assertEquals(1, stored(9).getAutoTrade());
+    }
+
+    @Test
+    void aSingleLiveSignalSendsNoRequest() {
+        signal(8, false);
+        h.fake.hedge = false;
+        service.enable(8L);
+        service.setAutoTrade(8L, 1);
+        StrategyUpdateDTO leverage = update(8);
+        leverage.setLeverage(5);
+        service.update(leverage);
+        assertNoModeQuery();
+    }
+
+    @Test
+    void paperDeletedAndStoppedStrategiesWithoutLivePositionsDoNotCount() {
+        signal(10, true, s -> {
+            s.setExecutionMode(ExecutionMode.PAPER);
+            s.setLeverage(5);
+        });
+        signal(11, true, s -> s.setLeverage(5));
+        strategies.deleteById(11L);
+        signal(12, false, s -> s.setLeverage(5));
+        openPosition(12);
+        h.jdbc.update("UPDATE trd_position SET trade_mode = 'PAPER'");
+        signal(9, false);
+        h.fake.hedge = false;
+        service.enable(9L);
+        service.setAutoTrade(9L, 1);
+        assertNoModeQuery();
+    }
+
+    @Test
+    void spotStrategiesAreNotChecked() {
+        h.jdbc.update("UPDATE trd_exchange_account SET market_type = 'SPOT'");
+        signal(8, true);
+        signal(9, false, s -> s.setLeverage(5));
+        service.enable(9L);
+        service.setAutoTrade(9L, 1);
+        assertNoModeQuery();
+    }
+
+    @Test
+    void stoppedStrategyStillHoldingALivePositionCounts() {
+        signal(8, false, s -> s.setLeverage(5));
+        openPosition(8);
+        signal(9, false);
+        assertRejected(9, "fast-8", "已停用但有未平仓持仓", "杠杆 5");
+    }
+
+    @Test
+    void editingAnEnabledStrategyChecksOnlyConflictFields() {
+        signal(8, true);
+        signal(9, true, s -> s.setLeverage(5));
+        // 冲突已经存在：改止损和停用都不能被挡住
+        StrategyUpdateDTO stop = update(9);
+        stop.setStopLossPct(new BigDecimal("3"));
+        stop.setLeverage(5);
+        stop.setMarginType(MarginType.ISOLATED);
+        service.update(stop);
+        assertEquals(0, new BigDecimal("3").compareTo(stored(9).getStopLossPct()));
+
+        StrategyUpdateDTO leverage = update(9);
+        leverage.setLeverage(4);
+        StrategyUpdateDTO margin = update(9);
+        margin.setMarginType(MarginType.CROSS);
+        StrategyUpdateDTO auto = update(9);
+        auto.setAutoTrade(1);
+        for (StrategyUpdateDTO dto : List.of(leverage, margin, auto)) {
+            assertTrue(message(() -> service.update(dto)).contains("fast-8"));
+        }
+        assertEquals(5, stored(9).getLeverage());
+        service.disable(9L);
+        assertEquals(0, stored(9).getEnabled());
+    }
+
+    @Test
+    void movingAnEnabledStrategyIntoAConflictIsRejected() {
+        signal(8, true);
+        signal(9, true, s -> {
+            s.setLeverage(5);
+            s.setSymbol("BTCUSDT");
+        });
+        signal(10, true, s -> {
+            s.setLeverage(5);
+            s.setAccountId(99L);
+        });
+        signal(11, true, s -> {
+            s.setLeverage(5);
+            s.setExecutionMode(ExecutionMode.PAPER);
+        });
+        StrategyUpdateDTO symbol = update(9);
+        symbol.setSymbol("ETHUSDT");
+        StrategyUpdateDTO account = update(10);
+        account.setAccountId(LiveHarness.ACCOUNT_ID);
+        StrategyUpdateDTO mode = update(11);
+        mode.setExecutionMode(ExecutionMode.LIVE);
+        for (StrategyUpdateDTO dto : List.of(symbol, account, mode)) {
+            assertTrue(message(() -> service.update(dto)).contains("fast-8"), dto.getId().toString());
+        }
+    }
+
+    @Test
+    void editingAnEnabledTargetStopIsNotBlockedByAStoppedHolder() {
+        signal(8, false, s -> s.setLeverage(5));
+        target(7, true);
+        openPosition(8);
+        StrategyUpdateDTO stop = update(7);
+        stop.setStopLossPct(new BigDecimal("8"));
+        service.update(stop);
+        StrategyUpdateDTO margin = update(7);
+        margin.setLeverage(3);
+        assertTrue(message(() -> service.update(margin)).contains("fast-8"));
+        assertTrue(message(() -> service.enable(7L)).contains("fast-8"));
     }
 }

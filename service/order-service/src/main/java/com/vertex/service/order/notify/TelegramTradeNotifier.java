@@ -148,6 +148,8 @@ public class TelegramTradeNotifier implements TradeNotifier {
             case "OPEN_UNCONFIRMED" -> "开仓结果待确认";
             case "OPEN_BLOCKED" -> "反向开仓已放弃";
             case "EXTRA_OPEN" -> "平仓后挂单又成交";
+            case "NO_STOP_LOSS" -> "持仓没有止损 - 需人工处理";
+            case "BOOKING_FAILED" -> "开仓成交但入账失败";
             default -> "平仓告警";
         };
     }

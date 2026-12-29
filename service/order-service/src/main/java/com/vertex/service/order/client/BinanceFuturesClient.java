@@ -18,6 +18,9 @@ import org.springframework.stereotype.Component;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.util.Set;
+import java.util.Locale;
+import java.util.HashSet;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -395,6 +398,10 @@ public class BinanceFuturesClient {
                 if (binanceCode == -4046) {
                     // -4046: "No need to change margin type." 保证金模式已是目标值，安全忽略
                     log.debug("[Futures] MarginType already set to {} for {}, skipping", binanceMarginType, binanceSymbol);
+                } else if ((binanceCode == -4047 || binanceCode == -4048)
+                        && isMarginTypeAlready(apiKey, apiSecret, binanceSymbol, marginType, marketType)) {
+                    // -4047 有挂单 / -4048 有持仓：此时改不了模式，但交易所当前已是目标值
+                    log.info("[Futures] MarginType already {} for {} (code {})", binanceMarginType, binanceSymbol, binanceCode);
                 } else {
                     log.error("[Futures] setMarginType failed: symbol={}, marginType={}, code={}, body={}",
                             binanceSymbol, binanceMarginType, response.code(), bodyStr);
@@ -407,6 +414,30 @@ public class BinanceFuturesClient {
             log.error("[Futures] setMarginType error: {}", e.getMessage(), e);
             throw new BizException(GlobalError.TRADE_API_ERROR);
         }
+    }
+
+    /** 交易所上该交易对的保证金模式是否已是目标值；查询失败、缺字段、多行不一致都算否 */
+    private boolean isMarginTypeAlready(String apiKey, String apiSecret, String binanceSymbol,
+                                        MarginType target, MarketType marketType) {
+        Set<String> current = new HashSet<>();
+        try {
+            JSONArray rows = getPositionRisk(apiKey, apiSecret, binanceSymbol, marketType);
+            for (int i = 0; i < rows.size(); i++) {
+                JSONObject row = rows.getJSONObject(i);
+                // COINM 的接口可能返回其他交易对
+                if (binanceSymbol.equals(row.getString("symbol"))) {
+                    String mode = row.getString("marginType");
+                    current.add(mode == null ? "unknown" : mode.toLowerCase(Locale.ROOT));
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[Futures] 查询当前保证金模式失败: symbol={}, {}", binanceSymbol, e.getMessage());
+        }
+        boolean same = current.equals(Set.of(target.name().toLowerCase(Locale.ROOT)));
+        if (!same) {
+            log.error("[Futures] 保证金模式未确认: symbol={}, current={}, target={}", binanceSymbol, current, target);
+        }
+        return same;
     }
 
     /**

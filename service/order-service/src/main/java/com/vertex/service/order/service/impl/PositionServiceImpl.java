@@ -7,6 +7,7 @@ import com.vertex.common.core.GlobalError;
 import com.vertex.common.core.exception.BizException;
 import com.vertex.common.core.page.PageResult;
 import com.vertex.model.dto.trading.PositionQueryDTO;
+import com.vertex.model.entity.trading.ExecutionMode;
 import com.vertex.model.entity.trading.Position;
 import com.vertex.model.entity.trading.PositionSide;
 import com.vertex.model.entity.trading.PositionStatus;
@@ -114,6 +115,17 @@ public class PositionServiceImpl implements IPositionService {
     @Override
     public boolean hasOpenPosition(Long strategyId) {
         return !positionManagementService.findOpenPositionsByStrategy(strategyId).isEmpty();
+    }
+
+    @Override
+    public java.util.Set<Long> findStrategyIdsWithOpenLivePosition(Long accountId, String symbol) {
+        return positionMapper.selectList(new LambdaQueryWrapper<Position>()
+                        .eq(Position::getAccountId, accountId)
+                        .eq(Position::getSymbol, symbol)
+                        .eq(Position::getTradeMode, ExecutionMode.LIVE)
+                        .eq(Position::getStatus, PositionStatus.OPEN)
+                        .eq(Position::getDeleted, 0))
+                .stream().map(Position::getStrategyId).collect(java.util.stream.Collectors.toSet());
     }
 
     /** 单条查询时解析策略名称 */

@@ -17,4 +17,7 @@ public interface IPositionService {
 
     /** 策略是否还有未平仓持仓 */
     boolean hasOpenPosition(Long strategyId);
+
+    /** 指定账户、交易对上还有未平仓实盘持仓的策略 ID（不按用户过滤） */
+    java.util.Set<Long> findStrategyIdsWithOpenLivePosition(Long accountId, String symbol);
 }

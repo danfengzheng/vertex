@@ -814,6 +814,9 @@ public class PositionManagementService {
         // 后续 setStopLossTakeProfit 会基于新均价重新计算 TP1 触发价。
         existing.setInitialQuantity(totalQty);
         existing.setTakeProfitStage(0);
+        // 加仓时按新杠杆/保证金模式设置过交易所，整个仓位随之改变
+        if (order.getLeverage() != null) existing.setLeverage(order.getLeverage());
+        if (order.getMarginType() != null) existing.setMarginType(order.getMarginType());
         updateUnrealizedPnl(existing);
 
         // 列级精确更新：只写均价相关字段，避免 updateById 全量覆盖并发写入的
@@ -826,7 +829,9 @@ public class PositionManagementService {
                 .set(Position::getCurrentPrice,    existing.getCurrentPrice())
                 .set(Position::getUnrealizedPnl,   existing.getUnrealizedPnl())
                 .set(Position::getInitialQuantity, existing.getInitialQuantity())
-                .set(Position::getTakeProfitStage, existing.getTakeProfitStage()));
+                .set(Position::getTakeProfitStage, existing.getTakeProfitStage())
+                .set(order.getLeverage() != null, Position::getLeverage, order.getLeverage())
+                .set(order.getMarginType() != null, Position::getMarginType, order.getMarginType()));
     }
 
     /**

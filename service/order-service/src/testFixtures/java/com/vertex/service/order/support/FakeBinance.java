@@ -86,6 +86,13 @@ public final class FakeBinance implements Interceptor {
     public volatile boolean accountFails;
     /** 非 0 时设置杠杆返回该错误码 */
     public volatile int leverageErrorCode;
+    /** 非 0 时设置保证金模式返回该错误码 */
+    public volatile int marginTypeErrorCode;
+    /** positionRisk 返回的保证金模式（小写）；null 表示不带该字段 */
+    public volatile String positionMarginType = "isolated";
+    /** 非空时第二行起（双向持仓的 SHORT）返回这个模式 */
+    public volatile String shortMarginType;
+    public volatile boolean positionRiskFails;
     public volatile BigDecimal price = new BigDecimal("3000");
     public volatile BigDecimal marginBalance = new BigDecimal("10000");
     public volatile BigDecimal availableBalance = new BigDecimal("10000");
@@ -220,6 +227,7 @@ public final class FakeBinance implements Interceptor {
             return Reply.ok(new JSONObject());
         }
         if (path.endsWith("/marginType")) {
+            if (marginTypeErrorCode != 0) return Reply.error(marginTypeErrorCode, "margin type rejected");
             return Reply.ok(new JSONObject());
         }
         if (path.endsWith("/exchangeInfo")) {
@@ -233,10 +241,13 @@ public final class FakeBinance implements Interceptor {
             return Reply.ok(new JSONObject().fluentPut("markPrice", price.toPlainString()));
         }
         if (path.endsWith("/positionRisk")) {
+            if (positionRiskFails) throw new SocketTimeoutException("positionRisk");
             JSONArray array = new JSONArray();
             for (String side : hedge ? new String[]{"LONG", "SHORT"} : new String[]{"BOTH"}) {
                 BigDecimal qty = leg(p.get("symbol"), side);
                 array.add(new JSONObject().fluentPut("symbol", p.get("symbol")).fluentPut("positionSide", side)
+                        .fluentPut("marginType", "SHORT".equals(side) && shortMarginType != null
+                                ? shortMarginType : positionMarginType)
                         .fluentPut("positionAmt", ("SHORT".equals(side) ? qty.negate() : qty).toPlainString()));
             }
             return new Reply(200, array.toString());

@@ -69,6 +69,8 @@ public final class LiveHarness implements AutoCloseable {
     public volatile BigDecimal spotPrice;
     /** true = 本地没有现货行情 */
     public volatile boolean spotMissing;
+    /** 本地 K 线历史（新的在前），用于算 ATR；null 表示只有最新一根，ATR 算不出来 */
+    public volatile List<KLine> klineHistory;
     private boolean slippage;
     public final DataSource dataSource;
     public final JdbcTemplate jdbc;
@@ -157,9 +159,12 @@ public final class LiveHarness implements AutoCloseable {
                 () -> new OkHttpClient.Builder().addInterceptor(fake).build(), d -> d.setPrimary(true));
         c.registerBean(KLineStore.class, () -> {
             KLineStore store = mock(KLineStore.class);
-            when(store.query(any(), any(), any(), any(), any(), anyInt(), anyBoolean())).thenAnswer(inv -> spotMissing
-                    ? List.of() : List.of(KLine.builder().openTime(System.currentTimeMillis())
-                    .close(spotPrice != null ? spotPrice : fake.price).build()));
+            when(store.query(any(), any(), any(), any(), any(), anyInt(), anyBoolean())).thenAnswer(inv -> {
+                int limit = inv.getArgument(5);
+                if (limit > 1 && klineHistory != null) return klineHistory;
+                return spotMissing ? List.of() : List.of(KLine.builder().openTime(System.currentTimeMillis())
+                        .close(spotPrice != null ? spotPrice : fake.price).build());
+            });
             return store;
         });
         c.registerBean(AesGcmCryptoService.class, () -> {
