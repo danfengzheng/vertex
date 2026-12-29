@@ -949,6 +949,8 @@ export const StrategyConfig = () => {
         // 可清空的数字字段：用户清空输入后值为 undefined，JSON.stringify 会将其忽略，
         // 导致后端收不到 null 从而无法清空数据库中的旧值。
         // 这里显式将 undefined 转为 null，确保后端能识别用户的"清空"意图。
+        // 自动交易关闭时止损止盈等输入框不渲染，validateFields 不返回它们，
+        // 必须从表单里取回已载入的值，不能当作清空。
         const CLEARABLE_FIELDS = [
           'minSignalStrength', 'stopLossPct', 'takeProfitPct',
           'feeRate', 'atrStopMultiplier', 'atrTakeProfitMultiplier',
@@ -965,7 +967,7 @@ export const StrategyConfig = () => {
         const payload: Record<string, unknown> = { id: editingId, ...signalValues };
         if (convertingFromTarget) payload.strategyType = 'SIGNAL';
         CLEARABLE_FIELDS.forEach((key) => {
-          if (payload[key] === undefined) payload[key] = null;
+          if (payload[key] === undefined) payload[key] = form.getFieldValue(key) ?? null;
         });
         await strategyApi.update(payload as unknown as Parameters<typeof strategyApi.update>[0]);
         message.success(t('message.strategy.updateSuccess'));

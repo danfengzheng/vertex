@@ -1,6 +1,7 @@
 package com.vertex.service.order.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.vertex.api.trading.IOrderService;
 import com.vertex.common.core.GlobalError;
@@ -65,8 +66,15 @@ public class OrderServiceImpl implements IOrderService {
                 || order.getClientOrderId().startsWith("vxo"))) {
             throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
         }
+        // 按读到的状态更新：期间订单被确认或成交时，不能再改成已取消
+        OrderStatus readStatus = order.getStatus();
         order.setStatus(OrderStatus.CANCELLED);
-        orderMapper.updateById(order);
+        int rows = orderMapper.update(order, new LambdaUpdateWrapper<Order>()
+                .eq(Order::getId, id)
+                .eq(Order::getStatus, readStatus));
+        if (rows != 1) {
+            throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL.getCode(), "订单已处理，请刷新后查看");
+        }
     }
 
     @Override

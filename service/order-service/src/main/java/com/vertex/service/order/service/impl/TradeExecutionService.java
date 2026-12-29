@@ -784,6 +784,8 @@ public class TradeExecutionService {
 
     /**
      * 确认 PENDING 订单（MANUAL 模式）
+     *
+     * @param strategy 传 null 时按订单的策略 ID 查出；开仓后的止损止盈、杠杆和保证金模式都取自它
      */
     public void confirmOrder(Long orderId, Strategy strategy) {
         Order order = orderMapper.selectById(orderId);
@@ -805,10 +807,21 @@ public class TradeExecutionService {
                     && (hasUnconfirmedOpen(order.getStrategyId()) || hasExtraPending(order.getStrategyId()))) {
                 throw new BizException(GlobalError.TRADE_API_ERROR, "该策略还有结果未确认的开仓单，暂不能下单");
             }
-            submitConfirmed(order, strategy);
+            Strategy source = strategy != null ? strategy : strategyRefMapper.selectById(order.getStrategyId());
+            if (source == null && isOpening(order)) {
+                throw new BizException(GlobalError.STRATEGY_NOT_FOUND.getCode(),
+                        "订单所属策略已删除，无法设置止损止盈，不能开仓");
+            }
+            submitConfirmed(order, source);
         } finally {
             lock.unlock();
         }
+    }
+
+    /** 合约看 reduceOnly；现货只有买入是开仓 */
+    private static boolean isOpening(Order order) {
+        boolean futures = order.getMarketType() != null && order.getMarketType().isFutures();
+        return futures ? !order.isReduceOnly() : order.getSide() == OrderSide.BUY;
     }
 
     private void submitConfirmed(Order order, Strategy strategy) {
@@ -817,8 +830,18 @@ public class TradeExecutionService {
             order.setClientOrderId(clientOrderId(order));
             if (!order.isReduceOnly()) paperTradingService.recordSpotRefPrice(order);
         }
-        orderMapper.updateById(order);
+        claimPending(order);
         doExecute(order, strategy);
+    }
+
+    /** 只有库里仍是 PENDING 才能改状态：重复点击确认，或确认与拒绝同时到达时，只有一个生效 */
+    private void claimPending(Order order) {
+        int rows = orderMapper.update(order, new LambdaUpdateWrapper<Order>()
+                .eq(Order::getId, order.getId())
+                .eq(Order::getStatus, OrderStatus.PENDING));
+        if (rows != 1) {
+            throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL.getCode(), "订单已处理，请刷新后查看");
+        }
     }
 
     /**
@@ -833,7 +856,7 @@ public class TradeExecutionService {
             throw new BizException(GlobalError.TRADE_ORDER_CANNOT_CANCEL);
         }
         order.setStatus(OrderStatus.REJECTED);
-        orderMapper.updateById(order);
+        claimPending(order);
     }
 
     // ─── 内部执行 ─────────────────────────────────────────────
@@ -912,14 +935,9 @@ public class TradeExecutionService {
                 }
 
                 // 模拟盘合约开仓：把策略的杠杆和保证金模式带到持仓（实盘在 finishLiveOpen 里设置）
-                // 页面确认订单时不传 strategy，需自行查出
-                if (mt != null && mt.isFutures() && !order.isReduceOnly()) {
-                    Strategy source = strategy != null || order.getStrategyId() == null
-                            ? strategy : strategyRefMapper.selectById(order.getStrategyId());
-                    if (source != null) {
-                        order.setLeverage(source.getLeverage());
-                        order.setMarginType(source.getMarginType());
-                    }
+                if (mt != null && mt.isFutures() && !order.isReduceOnly() && strategy != null) {
+                    order.setLeverage(strategy.getLeverage());
+                    order.setMarginType(strategy.getMarginType());
                 }
 
                 positionManagementService.updatePosition(order);
