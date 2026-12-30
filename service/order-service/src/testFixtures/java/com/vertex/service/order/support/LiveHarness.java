@@ -96,7 +96,7 @@ public final class LiveHarness implements AutoCloseable {
         account.setExchange("binance");
         account.setMarketType(MarketType.USDM);
         account.setApiKey("test-key");
-        account.setApiSecret("test-secret");
+        account.setApiSecret(FakeBinance.API_SECRET);
         account.setStatus(1);
         bean(ExchangeAccountMapper.class).insert(account);
     }

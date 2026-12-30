@@ -9,12 +9,15 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 import okio.Buffer;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.SocketTimeoutException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -68,6 +71,8 @@ public final class FakeBinance implements Interceptor {
         public String status = "NEW";
     }
 
+    /** 测试账户的密钥，用来校验每个请求的签名 */
+    public static final String API_SECRET = "test-secret";
     public static final BigDecimal STEP = new BigDecimal("0.001");
 
     /** 现货部分（/api/v3/），状态独立于合约 */
@@ -189,7 +194,8 @@ public final class FakeBinance implements Interceptor {
         }
         Reply reply;
         try {
-            reply = handle(call);
+            reply = signatureValid(raw) ? handle(call)
+                    : Reply.error(-1022, "Signature for this request is not valid.");
         } finally {
             // 超时的请求也算“处理完”：中断注入按请求序号对齐
             afterHandle.accept(call);
@@ -198,6 +204,21 @@ public final class FakeBinance implements Interceptor {
                 .code(reply.code).message(reply.code == 200 ? "OK" : "ERR")
                 .body(ResponseBody.create(reply.body, MediaType.parse("application/json")))
                 .build();
+    }
+
+    /** 与币安一致：签名必须等于 signature 参数之前全部内容的 HMAC；不带签名的公开接口不校验 */
+    private static boolean signatureValid(String raw) {
+        int at = raw == null ? -1 : raw.lastIndexOf("&signature=");
+        if (at < 0) return true;
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(API_SECRET.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            String expected = HexFormat.of().formatHex(
+                    mac.doFinal(raw.substring(0, at).getBytes(StandardCharsets.UTF_8)));
+            return expected.equals(raw.substring(at + "&signature=".length()));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private record Reply(int code, String body) {

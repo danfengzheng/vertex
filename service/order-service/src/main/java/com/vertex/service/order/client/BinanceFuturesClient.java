@@ -250,7 +250,9 @@ public class BinanceFuturesClient {
         params.append("&origClientOrderId=").append(clientOrderId);
         params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
         params.append("&timestamp=").append(System.currentTimeMillis());
-        params.append("&signature=").append(sign(params.toString(), apiSecret));
+        // 必须先算签名再拼接：写在同一个链式调用里会把 "&signature=" 也签进去，币安返回 -1022
+        String signature = sign(params.toString(), apiSecret);
+        params.append("&signature=").append(signature);
 
         Request request = new Request.Builder()
                 .url(baseUrl(marketType) + (marketType == MarketType.USDM ? "/fapi/v1/order" : "/dapi/v1/order")
@@ -273,7 +275,9 @@ public class BinanceFuturesClient {
         params.append("&origClientOrderId=").append(clientOrderId);
         params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
         params.append("&timestamp=").append(System.currentTimeMillis());
-        params.append("&signature=").append(sign(params.toString(), apiSecret));
+        // 必须先算签名再拼接：写在同一个链式调用里会把 "&signature=" 也签进去，币安返回 -1022
+        String signature = sign(params.toString(), apiSecret);
+        params.append("&signature=").append(signature);
 
         Request request = new Request.Builder()
                 .url(baseUrl(marketType) + (marketType == MarketType.USDM ? "/fapi/v1/order" : "/dapi/v1/order")
