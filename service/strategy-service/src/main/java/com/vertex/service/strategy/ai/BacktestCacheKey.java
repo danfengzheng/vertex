@@ -49,6 +49,14 @@ public final class BacktestCacheKey {
      * @param lastBar 回测区间内最后一根 K 线的标识，新 K 线到达后同一区间不再命中旧结果
      */
     public static String compute(Strategy strategy, BacktestConfigDTO config, String lastBar) {
+        return compute(strategy, config, lastBar, null);
+    }
+
+    /**
+     * @param makerFeeRate 按止盈挂单回测时的挂单费率；null 表示按市价止盈，key 与加这项功能之前相同
+     */
+    public static String compute(Strategy strategy, BacktestConfigDTO config, String lastBar,
+                                 java.math.BigDecimal makerFeeRate) {
         TreeMap<String, Object> snapshot = new TreeMap<>();
 
         // ── 引擎版本号（关键） ────────────────────────────
@@ -111,6 +119,10 @@ public final class BacktestCacheKey {
         snapshot.put("cfgFeeRate",        normBd(config.getFeeRate()));
         snapshot.put("cfgSlippageRate",   normBd(config.getSlippageRate()));
         snapshot.put("lastBar", lastBar);
+        if (makerFeeRate != null) {
+            snapshot.put("cfgTpMaker", true);
+            snapshot.put("cfgMakerFeeRate", normBd(makerFeeRate));
+        }
 
         // TreeMap 已保证 key 排序；JSON.toJSONString 默认按 Map 迭代顺序输出 → 稳定一致。
         // 不需要 MapSortField（那是给非有序 Map 用的，本处会引入额外开销）。

@@ -72,6 +72,7 @@ public final class LiveHarness implements AutoCloseable {
     /** 本地 K 线历史（新的在前），用于算 ATR；null 表示只有最新一根，ATR 算不出来 */
     public volatile List<KLine> klineHistory;
     private boolean slippage;
+    private boolean tpMaker;
     public final DataSource dataSource;
     public final JdbcTemplate jdbc;
     private final boolean targetLive;
@@ -138,6 +139,8 @@ public final class LiveHarness implements AutoCloseable {
         started.getBean(StopLossTakeProfitTask.class).stop();
         if (slippage) started.getBean(com.vertex.service.order.config.TradingProperties.class)
                 .getSlippage().setEnabled(true);
+        // 挂单对账同样由测试显式触发
+        started.getBean(com.vertex.service.order.task.TpMakerTask.class).stop();
         return started;
     }
 
@@ -148,6 +151,7 @@ public final class LiveHarness implements AutoCloseable {
                 .initializers(c -> register((GenericApplicationContext) c))
                 .run("--vertex.trading.enabled=true",
                         "--vertex.trading.target-live-enabled=" + targetLive,
+                        "--vertex.trading.tp-maker-live-enabled=" + tpMaker,
                         "--spring.main.allow-circular-references=false",
                         "--logging.level.root=" + System.getProperty("harness.log", "ERROR"));
     }
@@ -207,6 +211,12 @@ public final class LiveHarness implements AutoCloseable {
     public void enableSlippage() {
         slippage = true;
         bean(com.vertex.service.order.config.TradingProperties.class).getSlippage().setEnabled(true);
+    }
+
+    /** 全局闸门 vertex.trading.tp-maker-live-enabled；重启后保持 */
+    public void tpMakerGate(boolean on) {
+        tpMaker = on;
+        bean(com.vertex.service.order.config.TradingProperties.class).setTpMakerLiveEnabled(on);
     }
 
     public <T> T bean(Class<T> type) {

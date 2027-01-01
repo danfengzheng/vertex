@@ -157,6 +157,18 @@ export const PositionMonitor = () => {
       ),
     },
     {
+      title: t('text.trading.tpOrder'),
+      key: 'tpOrderStatus',
+      render: (_: unknown, record: PositionVO) => {
+        if (!record.tpOrderStatus) return '-';
+        const color = { RESTING: 'success', MARKET: 'default', ABNORMAL: 'error' }[record.tpOrderStatus];
+        const tag = <Tag color={color}>{t(`text.trading.tpOrder_${record.tpOrderStatus}`)}</Tag>;
+        return record.tpOrderReason
+          ? <Tooltip title={t(`text.trading.tpOrderReason_${record.tpOrderReason}`)}>{tag}</Tooltip>
+          : tag;
+      },
+    },
+    {
       title: t('text.trading.superTrendStopLoss'),
       dataIndex: 'superTrendStopLoss',
       key: 'superTrendStopLoss',

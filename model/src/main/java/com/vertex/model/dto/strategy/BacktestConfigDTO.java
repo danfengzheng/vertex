@@ -33,6 +33,12 @@ public class BacktestConfigDTO implements Serializable {
     /** 每次成交的滑点，不传默认 0.0002 (0.02%) */
     private BigDecimal slippageRate;
 
+    /** 止盈按挂单成交回测；不传则跟随策略的止盈挂单开关。只适用于合约 SIGNAL 单级止盈策略 */
+    private Boolean tpMaker;
+
+    /** 挂单手续费率 0～0.01，不传则取策略设置，再默认 0.0002 */
+    private BigDecimal makerFeeRate;
+
     /**
      * 是否启用 AI 批量分析（异步执行，不阻塞回测结果返回）。
      * 仅当 vertex.ai.gemini.enabled=true 时实际生效。

@@ -115,4 +115,8 @@ public class StrategyVO implements Serializable {
 
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
+
+    /** 止盈挂单开关 */
+    private Boolean tpMakerEnabled;
+    private java.math.BigDecimal tpMakerFeeRate;
 }

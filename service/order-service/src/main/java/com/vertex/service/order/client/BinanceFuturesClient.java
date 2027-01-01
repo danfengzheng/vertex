@@ -24,7 +24,11 @@ import java.util.HashSet;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
+import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -57,6 +61,8 @@ public class BinanceFuturesClient {
     private final ConcurrentHashMap<String, BigDecimal> stepSizeCache = new ConcurrentHashMap<>();
     /** 交易对 tickSize 缓存（"USDM:BTCUSDT" → tickSize，用于 LIMIT 价格对齐） */
     private final ConcurrentHashMap<String, BigDecimal> tickSizeCache = new ConcurrentHashMap<>();
+    /** 最小名义额缓存（同上） */
+    private final ConcurrentHashMap<String, BigDecimal> minNotionalCache = new ConcurrentHashMap<>();
     /** 账户持仓模式缓存（"apiKey:USDM" → true=hedge/false=one-way） */
     private final ConcurrentHashMap<String, Boolean> hedgeModeCache = new ConcurrentHashMap<>();
 
@@ -166,7 +172,9 @@ public class BinanceFuturesClient {
         }
         if (clientOrderId != null) {
             params.append("&newClientOrderId=").append(clientOrderId);
-            if ("MARKET".equals(effectiveType)) {
+            // 止盈挂单（vxp）也要最终结果：GTX 被拒时默认的 ACK 响应看不出来
+            if ("MARKET".equals(effectiveType)
+                    || ("GTX".equals(timeInForce) && clientOrderId.startsWith("vxp"))) {
                 params.append("&newOrderRespType=RESULT");
             }
         }
@@ -261,6 +269,137 @@ public class BinanceFuturesClient {
                 .addHeader("X-MBX-APIKEY", apiKey)
                 .build();
         return executeRequest(request, "cancelOrder");
+    }
+
+    // ─── 止盈挂单用 ───────────────────────────────────────
+
+    /** 数量步长；取不到返回 null */
+    public BigDecimal stepSize(String symbol, MarketType marketType) {
+        String binanceSymbol = toBinanceSymbol(symbol);
+        return getOrFetchStepSize(marketType.name() + ":" + binanceSymbol, binanceSymbol,
+                baseUrl(marketType), marketType);
+    }
+
+    /** 价格步长；取不到返回 null */
+    public BigDecimal tickSize(String symbol, MarketType marketType) {
+        String binanceSymbol = toBinanceSymbol(symbol);
+        String cacheKey = marketType.name() + ":" + binanceSymbol;
+        alignToTickSize(cacheKey, binanceSymbol, baseUrl(marketType), marketType, BigDecimal.ONE);
+        return tickSizeCache.get(cacheKey);
+    }
+
+    /** 最小名义额；取不到返回 0，由交易所拒单兜底 */
+    public BigDecimal minNotional(String symbol, MarketType marketType) {
+        String binanceSymbol = toBinanceSymbol(symbol);
+        String cacheKey = marketType.name() + ":" + binanceSymbol;
+        if (!minNotionalCache.containsKey(cacheKey)) {
+            fetchAndCacheFilters(binanceSymbol, baseUrl(marketType), marketType);
+        }
+        return minNotionalCache.getOrDefault(cacheKey, BigDecimal.ZERO);
+    }
+
+    /**
+     * 撤单，整个调用最多占用 timeoutMs（含排队、DNS、建连、重试）。
+     */
+    public JSONObject cancelOrderByClientId(String apiKey, String apiSecret, String symbol,
+                                            String clientOrderId, MarketType marketType, long timeoutMs) {
+        Request request = orderByClientIdRequest(apiKey, apiSecret, symbol, clientOrderId, marketType)
+                .delete().build();
+        return executeWithin(request, "cancelOrder", timeoutMs);
+    }
+
+    /** 同 {@link #findOrderByClientId(String, String, String, String, MarketType)}，整个调用最多占用 timeoutMs */
+    public JSONObject findOrderByClientId(String apiKey, String apiSecret, String symbol,
+                                          String clientOrderId, MarketType marketType, long timeoutMs) {
+        Request request = orderByClientIdRequest(apiKey, apiSecret, symbol, clientOrderId, marketType)
+                .get().build();
+        try {
+            return executeWithin(request, "findOrderByClientId", timeoutMs);
+        } catch (BizException e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("[" + ORDER_NOT_FOUND + "]")) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /** 某交易对当前挂着的订单 */
+    public JSONArray getOpenOrders(String apiKey, String apiSecret, String symbol, MarketType marketType) {
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
+        params.append("&timestamp=").append(System.currentTimeMillis());
+        String signature = sign(params.toString(), apiSecret);
+        params.append("&signature=").append(signature);
+        Request request = new Request.Builder()
+                .url(baseUrl(marketType) + (marketType == MarketType.USDM
+                        ? "/fapi/v1/openOrders" : "/dapi/v1/openOrders") + "?" + params)
+                .get()
+                .addHeader("X-MBX-APIKEY", apiKey)
+                .build();
+        return executeArrayRequest(accountingClient(), request, "getOpenOrders");
+    }
+
+    private Request.Builder orderByClientIdRequest(String apiKey, String apiSecret, String symbol,
+                                                   String clientOrderId, MarketType marketType) {
+        StringBuilder params = new StringBuilder();
+        params.append("symbol=").append(toBinanceSymbol(symbol));
+        params.append("&origClientOrderId=").append(clientOrderId);
+        params.append("&recvWindow=").append(properties.getBinance().getRecvWindow());
+        params.append("&timestamp=").append(System.currentTimeMillis());
+        String signature = sign(params.toString(), apiSecret);
+        params.append("&signature=").append(signature);
+        return new Request.Builder()
+                .url(baseUrl(marketType) + (marketType == MarketType.USDM ? "/fapi/v1/order" : "/dapi/v1/order")
+                        + "?" + params)
+                .addHeader("X-MBX-APIKEY", apiKey);
+    }
+
+    /**
+     * 带硬上限的请求。callTimeout 打断不了阻塞中的 DNS 解析，所以异步发出、限时等结果。
+     */
+    private JSONObject executeWithin(Request request, String op, long timeoutMs) {
+        long limit = Math.max(1, timeoutMs);
+        Call call = httpClient.newBuilder().callTimeout(limit, TimeUnit.MILLISECONDS).build().newCall(request);
+        CompletableFuture<JSONObject> result = new CompletableFuture<>();
+        call.enqueue(new Callback() {
+            @Override
+            public void onFailure(Call c, IOException e) {
+                result.completeExceptionally(e);
+            }
+
+            @Override
+            public void onResponse(Call c, Response response) {
+                try (response) {
+                    ResponseBody rb = response.body();
+                    String body = rb != null ? rb.string() : "";
+                    if (response.isSuccessful()) {
+                        result.complete(JSON.parseObject(body));
+                    } else {
+                        log.warn("[Futures] {} failed, code={}, body={}", op, response.code(), body);
+                        result.completeExceptionally(
+                                new BizException(GlobalError.TRADE_API_ERROR, extractBinanceMsg(body)));
+                    }
+                } catch (Exception e) {
+                    result.completeExceptionally(e);
+                }
+            }
+        });
+        try {
+            return result.get(limit, TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof BizException biz) throw biz;
+            log.warn("[Futures] {} error: {}", op, e.getCause().getMessage());
+            throw new BizException(GlobalError.TRADE_API_ERROR);
+        } catch (TimeoutException e) {
+            call.cancel();
+            log.warn("[Futures] {} exceeded {}ms", op, limit);
+            throw new BizException(GlobalError.TRADE_API_ERROR);
+        } catch (InterruptedException e) {
+            call.cancel();
+            Thread.currentThread().interrupt();
+            throw new BizException(GlobalError.TRADE_API_ERROR);
+        }
     }
 
     /**
@@ -649,6 +788,9 @@ public class BinanceFuturesClient {
                             stepSizeCache.put(cacheKey, step);
                             log.info("[Futures LOT_SIZE] {} stepSize={}", binanceSymbol, step.toPlainString());
                         }
+                    } else if ("MIN_NOTIONAL".equals(filterType)) {
+                        String notional = filter.getString("notional");
+                        if (notional != null) minNotionalCache.put(cacheKey, new BigDecimal(notional));
                     } else if ("PRICE_FILTER".equals(filterType)) {
                         String tickStr = filter.getString("tickSize");
                         if (tickStr != null) {

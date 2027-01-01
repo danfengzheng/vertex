@@ -22,6 +22,7 @@ import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.strategy.CapitalBase;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.strategy.StrategyType;
+import com.vertex.model.entity.strategy.StrategyTp;
 import com.vertex.model.entity.strategy.TargetRebalance;
 import com.vertex.model.entity.strategy.TargetState;
 import com.vertex.model.entity.trading.ExecutionMode;
@@ -36,6 +37,7 @@ import com.vertex.service.quote.source.QuoteDataSource;
 import com.vertex.service.strategy.config.TargetLiveProperties;
 import com.vertex.service.strategy.mapper.OrderRefMapper;
 import com.vertex.service.strategy.mapper.StrategyMapper;
+import com.vertex.service.strategy.mapper.StrategyTpMapper;
 import com.vertex.service.strategy.mapper.TargetRebalanceRefMapper;
 import com.vertex.service.strategy.mapper.TargetStateRefMapper;
 import com.vertex.service.strategy.service.StrategyDataWarmupService;
@@ -149,7 +151,9 @@ public class StrategyServiceImpl implements IStrategyService {
             normalizeTargetDefaults(strategy);
             validateTargetStrategy(strategy);
         }
+        validateTpMaker(strategy, dto.getTpMakerEnabled(), dto.getTpMakerFeeRate());
         strategyMapper.insert(strategy);
+        saveTpMaker(strategy.getId(), dto.getTpMakerEnabled(), dto.getTpMakerFeeRate());
         return strategy.getId();
     }
 
@@ -282,12 +286,15 @@ public class StrategyServiceImpl implements IStrategyService {
             validateLiveConflicts(strategy, true);
         }
 
+        validateTpMaker(strategy, dto.getTpMakerEnabled(), dto.getTpMakerFeeRate());
+
         // SIGNAL 的止损比例只对新开仓生效，不动已有持仓
         if (newType == StrategyType.TARGET && wasTarget && targetStopService != null) {
             return targetStopService.saveWithStop(strategy.getId(), strategy.getStopLossPct(),
                     Boolean.TRUE.equals(dto.getConfirmStopTrigger()), () -> strategyMapper.updateById(strategy));
         }
         strategyMapper.updateById(strategy);
+        saveTpMaker(strategy.getId(), dto.getTpMakerEnabled(), dto.getTpMakerFeeRate());
         return new StrategyUpdateResultVO();
     }
 
@@ -781,6 +788,77 @@ public class StrategyServiceImpl implements IStrategyService {
         }
     }
 
+    // ─── 止盈挂单开关（单独的表 stg_strategy_tp） ─────────
+
+    /** 用字段注入：保持构造方法不变 */
+    @Autowired(required = false)
+    private StrategyTpMapper strategyTpMapper;
+
+    private StrategyTp findTpMaker(Long strategyId) {
+        if (strategyTpMapper == null || strategyId == null) return null;
+        try {
+            return strategyTpMapper.selectById(strategyId);
+        } catch (org.springframework.jdbc.BadSqlGrammarException e) {
+            return null; // 没执行 V57
+        }
+    }
+
+    private void validateTpMaker(Strategy s, Boolean enabled, java.math.BigDecimal feeRate) {
+        if (feeRate != null && (feeRate.signum() < 0 || feeRate.compareTo(new java.math.BigDecimal("0.01")) > 0)) {
+            throw new BizException(GlobalError.PARAM_ERROR.getCode(), "挂单费率应在 0～0.01 之间");
+        }
+        if (!Boolean.TRUE.equals(enabled)) return;
+        String error = null;
+        if (StrategyType.isTarget(s.getStrategyType())) {
+            error = "止盈挂单只支持信号类策略";
+        } else if (s.getExecutionMode() != ExecutionMode.LIVE) {
+            error = "止盈挂单暂不支持模拟盘";
+        } else if (isPositive(s.getTakeProfitSize1())) {
+            error = "止盈挂单不支持分阶段止盈";
+        } else {
+            IExchangeAccountService accounts = accountServiceProvider.getIfAvailable();
+            ExchangeAccountVO account = accounts == null || s.getAccountId() == null
+                    ? null : accounts.getById(s.getAccountId());
+            if (account == null || account.getMarketType() != MarketType.USDM) {
+                error = "止盈挂单需要关联 U 本位合约账户";
+            }
+        }
+        if (error == null) {
+            try {
+                if (strategyTpMapper == null) error = "交易模块未启用";
+                else strategyTpMapper.selectById(-1L);
+            } catch (org.springframework.jdbc.BadSqlGrammarException e) {
+                error = "请先执行 V57 脚本";
+            }
+        }
+        if (error != null) throw new BizException(GlobalError.PARAM_ERROR.getCode(), error);
+    }
+
+    /** enabled、feeRate 为 null 表示不修改 */
+    private void saveTpMaker(Long strategyId, Boolean enabled, java.math.BigDecimal feeRate) {
+        if (enabled == null && feeRate == null) return;
+        StrategyTp row = findTpMaker(strategyId);
+        boolean exists = row != null;
+        // 关着且没有记录过：不写库（没执行 V57 时照常保存策略）
+        if (!exists && !Boolean.TRUE.equals(enabled)) return;
+        if (!exists) {
+            row = new StrategyTp();
+            row.setStrategyId(strategyId);
+            row.setEnabled(0);
+            row.setMakerFeeRate(new java.math.BigDecimal("0.0002"));
+        }
+        if (enabled != null) {
+            if (enabled && !Integer.valueOf(1).equals(row.getEnabled())) {
+                row.setEnabledAtMs(System.currentTimeMillis());
+            }
+            row.setEnabled(enabled ? 1 : 0);
+        }
+        if (feeRate != null) row.setMakerFeeRate(feeRate);
+        row.setUpdateTime(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC));
+        if (exists) strategyTpMapper.updateById(row);
+        else strategyTpMapper.insert(row);
+    }
+
     private static boolean isPositive(java.math.BigDecimal v) {
         return v != null && v.compareTo(java.math.BigDecimal.ZERO) > 0;
     }
@@ -794,6 +872,9 @@ public class StrategyServiceImpl implements IStrategyService {
         vo.setExitIndicatorConfigs(
                 JSON.parseArray(strategy.getExitIndicatorConfigs(), StrategyIndicatorConfig.class));
         vo.setMaxHoldingBars(strategy.getMaxHoldingBars());
+        StrategyTp tpMaker = findTpMaker(strategy.getId());
+        vo.setTpMakerEnabled(tpMaker != null && Integer.valueOf(1).equals(tpMaker.getEnabled()));
+        vo.setTpMakerFeeRate(tpMaker == null ? null : tpMaker.getMakerFeeRate());
         // 历史数据没有 strategy_type，按 SIGNAL 返回
         vo.setStrategyType(StrategyType.normalize(strategy.getStrategyType()));
         return vo;

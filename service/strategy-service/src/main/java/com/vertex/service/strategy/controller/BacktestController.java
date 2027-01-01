@@ -50,7 +50,9 @@ public class BacktestController {
             @RequestParam(required = false) BigDecimal initialCapital,
             @RequestParam(required = false) BigDecimal positionRatio,
             @RequestParam(required = false) BigDecimal feeRate,
-            @RequestParam(required = false) BigDecimal slippageRate) {
+            @RequestParam(required = false) BigDecimal slippageRate,
+            @RequestParam(required = false) Boolean tpMaker,
+            @RequestParam(required = false) BigDecimal makerFeeRate) {
         long endTime = System.currentTimeMillis();
         long startTime = endTime - (long) days * 24 * 60 * 60 * 1000;
 
@@ -62,6 +64,8 @@ public class BacktestController {
         config.setPositionRatio(positionRatio);
         config.setFeeRate(feeRate);
         config.setSlippageRate(slippageRate);
+        config.setTpMaker(tpMaker);
+        config.setMakerFeeRate(makerFeeRate);
 
         return Result.success(backtestService.runBacktest(config));
     }

@@ -24,6 +24,7 @@ import {
 import { aiApi, AiBacktestProgress } from '../../api/ai';
 import { EquityChart } from '../../components/EquityChart';
 import { alignTimeRange, stopLossPctToRatio } from './backtestAlign';
+import { tpMakerBacktestBlockReason } from './tpMaker';
 import { CombinedBacktestResultView } from './TargetBacktestResult';
 import { formatTimestamp } from '../../utils/date';
 
@@ -194,6 +195,24 @@ const BacktestCacheBar = ({
   );
 };
 
+/** 挂单回测的笔数，或没按挂单回测的原因 */
+const TpMakerSummary = ({ result }: {
+  result: Pick<BacktestResultVO, 'tpMaker' | 'makerFeeRate' | 'tpMakerFills' | 'tpMakerNote'>;
+}) => {
+  const { t } = useTranslation();
+  if (result.tpMakerNote) {
+    return <Alert type="warning" showIcon style={{ marginBottom: 16 }} message={result.tpMakerNote} />;
+  }
+  if (!result.tpMaker) return null;
+  return (
+    <Alert type="info" showIcon style={{ marginBottom: 16 }}
+      message={t('text.strategy.tpMakerSummary', {
+        count: result.tpMakerFills ?? 0, fee: String(result.makerFeeRate),
+      })}
+      description={t('text.strategy.tpMakerBacktestTip')} />
+  );
+};
+
 /**
  * 单笔 trade 的 AI 解读 Popover。
  * 点击 🤖 按钮，请求 AiTradeAnalysis 并弹出 quality / verdict / factors / summary。
@@ -304,6 +323,15 @@ export const BacktestPanel = ({
   const [combinedResult, setCombinedResult] = useState<CombinedBacktestResultVO | null>(null);
   const [alignedRange, setAlignedRange] = useState<{ start: number; end: number } | null>(null);
   const combineEnabled = canCombine && !!combineSlow;
+  // 不适用时置灰且不发送 tpMaker：后端按跟随策略处理，并在结果里说明
+  const makerBlocked = tpMakerBacktestBlockReason(strategy);
+  const makerChecked = Form.useWatch('tpMaker', form);
+  const makerParams = (values: Record<string, unknown>) => (makerBlocked
+    ? {}
+    : {
+        tpMaker: !!values.tpMaker,
+        ...(values.tpMaker ? { makerFeeRate: values.makerFeeRate as number | undefined } : {}),
+      });
 
   /** 合并回测：走 /admin/backtest/combined，慢腿参数与慢腿单独回测相同，开始/结束时间自动对齐 UTC 4h */
   const handleRunCombined = async (values: Record<string, unknown>) => {
@@ -334,6 +362,7 @@ export const BacktestPanel = ({
         feeRate: Number(values.slowFeeRate),
         slippageRate: Number(values.slowSlippageRate),
         ...(stopLossRatio === null ? {} : { stopLossRatio }),
+        ...makerParams(values),
       };
       const response = await backtestApi.combined(payload);
       if (response.code === 200 && response.data) {
@@ -371,6 +400,7 @@ export const BacktestPanel = ({
         slippageRate: values.slippageRate,
         enableAiAnalysis: !!values.enableAiAnalysis,
         forceRefresh: !!values.forceRefresh,
+        ...makerParams(values),
       };
 
       const response = await backtestApi.run(config);
@@ -501,6 +531,18 @@ export const BacktestPanel = ({
           : '-';
       },
     },
+    ...(result?.tpMaker ? [{
+      title: t('text.strategy.exitMethod'),
+      dataIndex: 'exitMethod',
+      key: 'exitMethod',
+      width: 120,
+      render: (v: string | undefined, r: { exitFeeRate?: string | number | null }) => (
+        <Tag color={v === 'MAKER' ? 'success' : 'default'}>
+          {t(v === 'MAKER' ? 'text.strategy.exitMethodMaker' : 'text.strategy.exitMethodTaker')}
+          {r.exitFeeRate != null ? ` ${Number(r.exitFeeRate)}` : ''}
+        </Tag>
+      ),
+    }] : []),
     {
       title: 'AI',
       key: 'aiAnalysis',
@@ -567,6 +609,29 @@ export const BacktestPanel = ({
         <Form.Item name="slippageRate" label={t('text.strategy.slippageRate')} initialValue={0.0002}>
           <InputNumber min={0} max={0.01} step={0.0001} style={{ width: 90 }} />
         </Form.Item>
+        {makerBlocked ? (
+          <Form.Item>
+            <Tooltip title={t(makerBlocked)}>
+              <Checkbox disabled checked={false}>{t('text.strategy.tpMakerBacktest')}</Checkbox>
+            </Tooltip>
+          </Form.Item>
+        ) : (
+          <>
+            <Form.Item name="tpMaker" valuePropName="checked" initialValue={!!strategy?.tpMakerEnabled}>
+              <Checkbox>
+                <Tooltip title={t('text.strategy.tpMakerBacktestTip')}>
+                  {t('text.strategy.tpMakerBacktest')}
+                </Tooltip>
+              </Checkbox>
+            </Form.Item>
+            {makerChecked && (
+              <Form.Item name="makerFeeRate" label={t('text.strategy.makerFeeRate')}
+                initialValue={Number(strategy?.tpMakerFeeRate ?? 0.0002)}>
+                <InputNumber min={0} max={0.01} step={0.0001} style={{ width: 100 }} />
+              </Form.Item>
+            )}
+          </>
+        )}
         {/*
          * 注意：Antd Form.Item 会给「直接子节点」注入 checked/onChange。
          * 之前 Tooltip 作为直接子节点吞掉了这两个 prop → Checkbox 是 uncontrolled，
@@ -683,10 +748,14 @@ export const BacktestPanel = ({
 
       <Spin spinning={loading}>
         {combinedResult && (
-          <CombinedBacktestResultView result={combinedResult} />
+          <>
+            <TpMakerSummary result={combinedResult} />
+            <CombinedBacktestResultView result={combinedResult} />
+          </>
         )}
         {result && (
           <>
+            <TpMakerSummary result={result} />
             {result.priceSource === 'SPOT_FALLBACK' && (
               <Alert type="warning" showIcon style={{ marginBottom: 16 }}
                 message={t('text.strategy.backtestSpotFallback')} />

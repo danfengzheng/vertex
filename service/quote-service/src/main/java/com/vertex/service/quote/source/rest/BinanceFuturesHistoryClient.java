@@ -61,10 +61,17 @@ public class BinanceFuturesHistoryClient {
      */
     public synchronized Map<Long, BigDecimal> closes(String symbol, KLineInterval interval, List<Long> openTimes) throws IOException {
         Map<Long, BigDecimal> result = new HashMap<>();
+        bars(symbol, interval, openTimes).forEach((time, k) -> result.put(time, k.getClose()));
+        return result;
+    }
+
+    /** 合约 K 线（含最高、最低价）：openTime → K 线，规则同 {@link #closes} */
+    public synchronized Map<Long, KLine> bars(String symbol, KLineInterval interval, List<Long> openTimes) throws IOException {
+        Map<Long, KLine> result = new HashMap<>();
         if (openTimes.isEmpty()) return result;
         long last = openTimes.get(openTimes.size() - 1);
         for (KLine k : klineStore.query(STORE_EXCHANGE, symbol, interval, openTimes.get(0), last, Integer.MAX_VALUE, true)) {
-            result.put(k.getOpenTime(), k.getClose());
+            result.put(k.getOpenTime(), k);
         }
         int i = 0;
         while (i < openTimes.size()) {
@@ -81,12 +88,34 @@ public class BinanceFuturesHistoryClient {
                     .filter(k -> Boolean.TRUE.equals(k.getClosed())).toList();
             closed.forEach(k -> {
                 k.setExchange(STORE_EXCHANGE);
-                result.put(k.getOpenTime(), k.getClose());
+                result.put(k.getOpenTime(), k);
             });
             if (!closed.isEmpty()) klineStore.saveBatch(closed);
             while (i < openTimes.size() && openTimes.get(i) <= pageEnd) i++;
         }
         return result;
+    }
+
+    /**
+     * 合约当前的价格步长。
+     *
+     * @throws IOException 接口不可用或返回里没有该交易对的步长
+     */
+    public synchronized BigDecimal tickSize(String symbol) throws IOException {
+        String wanted = plain(symbol);
+        JSONArray symbols = JSON.parseObject(get("/fapi/v1/exchangeInfo")).getJSONArray("symbols");
+        for (int i = 0; symbols != null && i < symbols.size(); i++) {
+            JSONObject info = symbols.getJSONObject(i);
+            if (!wanted.equals(info.getString("symbol"))) continue;
+            JSONArray filters = info.getJSONArray("filters");
+            for (int j = 0; filters != null && j < filters.size(); j++) {
+                JSONObject filter = filters.getJSONObject(j);
+                if (!"PRICE_FILTER".equals(filter.getString("filterType"))) continue;
+                BigDecimal tick = filter.getBigDecimal("tickSize");
+                if (tick != null && tick.signum() > 0) return tick;
+            }
+        }
+        throw new IOException("no tickSize for " + wanted);
     }
 
     /** 资金费率：结算时间（取整到分钟）→ 费率，正数表示多头付给空头 */

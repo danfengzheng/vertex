@@ -46,6 +46,9 @@ public class FuturesCloseService {
     private final BinanceFuturesClient client;
     private final PositionMapper positionMapper;
     private final CompositeTradeNotifier notifier;
+    /** 合约实盘止盈挂单（可选）。只在该方向有没结清的挂单时改变行为 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private TpMakerService tpMaker;
 
     enum Lookup { FINAL, NOT_FOUND, UNRESOLVED }
 
@@ -108,6 +111,12 @@ public class FuturesCloseService {
                 return;
             }
 
+            if (tpMaker != null && tpMaker.hasUnsettled(order)) {
+                if (!prepareTpRetry(order, error, apiKey, apiSecret)) return;
+                // 挂单仍未结清时不能按“外部平仓”记账，否则挂单成交的部分会记两次
+                if (tpMaker.hasUnsettled(order)) continue;
+            }
+
             // 确认订单没有进入交易所。可能是仓位已在交易所侧消失（手动平仓 / 强平）
             if (markIfClosedExternally(order, apiKey, apiSecret)) {
                 alert(quiet, order, "RECONCILED",
@@ -120,6 +129,52 @@ public class FuturesCloseService {
         alert(quiet, order, "FINAL_GIVEUP",
                 "重试 " + MAX_ATTEMPTS + " 次均未成交，请立即在币安手动处理 " + order.getSymbol()
                         + "。首次错误: " + firstError);
+    }
+
+    /**
+     * 市价单没下成且有止盈挂单：再撤一次并结清，按剩余数量重试。
+     *
+     * @return false 表示不应再下单（order 已置为 REJECTED）
+     */
+    private boolean prepareTpRetry(Order order, String error, String apiKey, String apiSecret) {
+        Position local = openPositionOf(order);
+        if (local == null) return true;
+        tpMaker.release(local);
+        local = openPositionOf(order);
+        if (local == null) {
+            order.setStatus(OrderStatus.REJECTED);
+            order.setErrorMsg(TpMakerService.FILLED_BY_TP);
+            return false;
+        }
+        if (error == null || !error.startsWith("[-2022]")) return true;
+        if (tpMaker.firstTime("retry:" + local.getId())) {
+            notifier.notifyCloseFailureAsync(order, "TP_REDUCE_ONLY_RETRY",
+                    "市价平仓被只减仓限制拒绝，已再次撤销止盈挂单并按剩余数量重试 " + order.getSymbol());
+        }
+        try {
+            BigDecimal quantity = order.getQuantity().min(local.getQuantity())
+                    .min(remotePosition(order, apiKey, apiSecret).quantity());
+            if (quantity.signum() > 0) {
+                order.setQuantity(quantity);
+            } else if (tpMaker.hasUnsettled(order)) {
+                order.setStatus(OrderStatus.REJECTED);
+                order.setErrorMsg("止盈挂单结果待确认");
+                return false;
+            }
+        } catch (Exception e) {
+            log.warn("[Close] Cannot verify remote position for {}: {}", order.getSymbol(), e.getMessage());
+        }
+        return true;
+    }
+
+    private Position openPositionOf(Order order) {
+        return positionMapper.selectOne(new LambdaQueryWrapper<Position>()
+                .eq(Position::getStrategyId, order.getStrategyId())
+                .eq(Position::getAccountId, order.getAccountId())
+                .eq(Position::getSymbol, order.getSymbol())
+                .eq(Position::getSide, closedSide(order))
+                .eq(Position::getStatus, PositionStatus.OPEN)
+                .last("LIMIT 1"));
     }
 
     /**
@@ -214,7 +269,9 @@ public class FuturesCloseService {
         // 全平单完全成交但数量略小：交易所按步长截断了本地数量。按全部平掉记账，
         // 否则会留下低于步长、永远无法平掉的残余持仓。
         // 减仓单（partial_close=1，含分阶段止盈）不是全平，必须按交易所真实成交量入账。
-        boolean fullClose = order.isReduceOnly() && !order.isPartialClose() && "FILLED".equals(status);
+        // 挂单未结清时交易所可能把超量单缩量成交，只能按实际成交量记
+        boolean fullClose = order.isReduceOnly() && !order.isPartialClose() && "FILLED".equals(status)
+                && (tpMaker == null || !tpMaker.hasUnsettled(order));
         order.setStatus(OrderStatus.FILLED);
         order.setFilledQuantity(fullClose ? order.getQuantity() : executed);
         order.setFilledPrice(price);

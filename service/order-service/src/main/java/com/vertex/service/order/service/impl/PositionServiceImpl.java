@@ -42,6 +42,10 @@ public class PositionServiceImpl implements IPositionService {
     private final PaperTradingService paperTradingService;
     private final TradeExecutionService tradeExecutionService;
 
+    /** 用字段注入：保持构造方法不变 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private TpOrderStatusService tpOrderStatusService;
+
     @Override
     public PositionVO getById(Long id) {
         Position position = positionMapper.selectById(id);
@@ -52,7 +56,9 @@ public class PositionServiceImpl implements IPositionService {
             throw new BizException(GlobalError.FORBIDDEN);
         }
         String strategyName = resolveStrategyName(position.getStrategyId());
-        return toVO(position, strategyName);
+        PositionVO vo = toVO(position, strategyName);
+        applyTpOrderStatus(List.of(position), List.of(vo));
+        return vo;
     }
 
     @Override
@@ -90,6 +96,7 @@ public class PositionServiceImpl implements IPositionService {
                 .map(p -> toVO(p, strategyNameMap.get(p.getStrategyId())))
                 .collect(Collectors.toList());
 
+        applyTpOrderStatus(result.getRecords(), records);
         return PageResult.of(result.getTotal(), records);
     }
 
@@ -126,6 +133,17 @@ public class PositionServiceImpl implements IPositionService {
                         .eq(Position::getStatus, PositionStatus.OPEN)
                         .eq(Position::getDeleted, 0))
                 .stream().map(Position::getStrategyId).collect(java.util.stream.Collectors.toSet());
+    }
+
+    private void applyTpOrderStatus(List<Position> positions, List<PositionVO> records) {
+        if (tpOrderStatusService == null) return;
+        Map<Long, TpOrderStatusService.Status> statuses = tpOrderStatusService.statuses(positions);
+        records.forEach(vo -> {
+            TpOrderStatusService.Status status = statuses.get(vo.getId());
+            if (status == null) return;
+            vo.setTpOrderStatus(status.status());
+            vo.setTpOrderReason(status.reason());
+        });
     }
 
     /** 单条查询时解析策略名称 */

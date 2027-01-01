@@ -74,6 +74,23 @@ class BinanceFuturesHistoryClientTest {
         assertEquals("ETHUSDT", requests.get(0).queryParameter("symbol"));
     }
 
+    @Test
+    void barsKeepHighAndLow() throws IOException {
+        KLine bar = client(url -> klines(url)).bars("ETHUSDT", KLineInterval.M5, List.of(0L)).get(0L);
+        assertNotNull(bar.getHigh());
+        assertNotNull(bar.getLow());
+    }
+
+    @Test
+    void tickSizeComesFromTheSymbolsPriceFilter() throws IOException {
+        String info = "{\"symbols\":[{\"symbol\":\"BTCUSDT\",\"filters\":[{\"filterType\":\"PRICE_FILTER\",\"tickSize\":\"0.10\"}]},"
+                + "{\"symbol\":\"ETHUSDT\",\"filters\":[{\"filterType\":\"LOT_SIZE\"},"
+                + "{\"filterType\":\"PRICE_FILTER\",\"tickSize\":\"0.01\"}]}]}";
+        assertEquals(new BigDecimal("0.01"), client(url -> info).tickSize("ETH-USDT"));
+        assertThrows(IOException.class, () -> client(url -> info).tickSize("SOLUSDT"));
+        assertThrows(IOException.class, () -> client(url -> "{}").tickSize("ETHUSDT"));
+    }
+
     private static String klines(HttpUrl url) {
         StringJoiner j = new StringJoiner(",", "[", "]");
         long end = Long.parseLong(url.queryParameter("endTime"));

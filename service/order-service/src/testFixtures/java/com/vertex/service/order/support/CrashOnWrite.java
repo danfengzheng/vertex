@@ -11,6 +11,8 @@ public class CrashOnWrite implements Interceptor {
 
     public volatile int crashAt = -1;
     public volatile boolean after;
+    /** 每次写库成功后回调（参数为语句名），用来在指定时刻插入别的操作 */
+    public volatile java.util.function.Consumer<String> onWrite = s -> {};
     public final java.util.List<String> statements = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     public void arm(int index, boolean afterWrite) {
@@ -26,6 +28,7 @@ public class CrashOnWrite implements Interceptor {
         statements.add(id.substring(id.lastIndexOf('.', id.lastIndexOf('.') - 1) + 1));
         if (index == crashAt && !after) throw new SimulatedCrash("before write " + id);
         Object result = invocation.proceed();
+        onWrite.accept(statements.isEmpty() ? "" : statements.get(statements.size() - 1));
         if (index == crashAt && after) throw new SimulatedCrash("after write " + id);
         return result;
     }

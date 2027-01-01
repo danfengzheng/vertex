@@ -69,6 +69,22 @@ public final class FakeBinance implements Interceptor {
         /** 累计成交额 */
         public BigDecimal quote = BigDecimal.ZERO;
         public String status = "NEW";
+        /** 止盈挂单（LIMIT + GTX 的只减仓单） */
+        public boolean resting;
+
+        public boolean working() {
+            return status.equals("NEW") || status.equals("PARTIALLY_FILLED");
+        }
+    }
+
+    /** 挂着只减仓限价单时，超出剩余额度的市价只减仓单怎么处理 */
+    public enum Occupancy {
+        /** 拒单 -2022 */
+        REJECT,
+        /** 接受，并让挂单失效 */
+        EXPIRE_RESTING,
+        /** 缩量成交 */
+        SHRINK
     }
 
     /** 测试账户的密钥，用来校验每个请求的签名 */
@@ -101,6 +117,7 @@ public final class FakeBinance implements Interceptor {
     /** 非空时第二行起（双向持仓的 SHORT）返回这个模式 */
     public volatile String shortMarginType;
     public volatile boolean positionRiskFails;
+    public volatile boolean userTradesFail;
     public volatile BigDecimal price = new BigDecimal("3000");
     public volatile BigDecimal marginBalance = new BigDecimal("10000");
     public volatile BigDecimal availableBalance = new BigDecimal("10000");
@@ -109,6 +126,42 @@ public final class FakeBinance implements Interceptor {
     public volatile Consumer<Call> beforeHandle = c -> {};
     public volatile Consumer<Call> afterHandle = c -> {};
     private long nextOrderId = 900_000;
+
+    // ─── 止盈挂单 ─────────────────────────────────────────
+    public volatile Occupancy occupancy = Occupancy.EXPIRE_RESTING;
+    /** 市价只减仓数量大于实际仓位时缩量成交（默认拒单） */
+    public volatile boolean shrinkOversize;
+    /** 会吃单的 GTX 返回 EXPIRED（默认 -5022） */
+    public volatile boolean gtxExpires;
+    public volatile BigDecimal makerFeeRate = new BigDecimal("0.0002");
+    /** 请求的处理延迟（毫秒）；null 或 0 表示不延迟 */
+    public volatile Function<Call, Long> delayMillis = c -> 0L;
+    /** true = 延迟期间不响应取消，模拟卡在 DNS 解析 */
+    public volatile boolean delayIgnoresCancel;
+    private final Deque<Kind> restingPlans = new ArrayDeque<>();
+
+    /** 下一张止盈挂单的结果：REJECT / TIMEOUT_FILLED（挂上了但没回应）/ TIMEOUT_LOST */
+    public synchronized void nextResting(Kind kind) {
+        restingPlans.add(kind);
+    }
+
+    /** 挂单按限价成交；totalFraction 为累计成交比例 */
+    public synchronized void fill(String clientOrderId, double totalFraction) {
+        FakeOrder order = byClientId(clientOrderId);
+        if (!order.working()) throw new IllegalStateException("order is " + order.status);
+        BigDecimal target = portion(order.quantity, totalFraction);
+        if (target.compareTo(order.executed) > 0) apply(order, target.subtract(order.executed));
+        if (!order.working()) return;
+        order.status = order.executed.compareTo(order.quantity) >= 0 ? "FILLED" : "PARTIALLY_FILLED";
+    }
+
+    public synchronized List<FakeOrder> restingOrders() {
+        return orders.stream().filter(o -> o.resting).toList();
+    }
+
+    public synchronized List<FakeOrder> workingResting() {
+        return orders.stream().filter(o -> o.resting && o.working()).toList();
+    }
 
     // ─── 测试控制 ─────────────────────────────────────────
 
@@ -188,6 +241,7 @@ public final class FakeBinance implements Interceptor {
             }
         }
         Call call = new Call(request.method(), request.url().encodedPath(), params, raw);
+        delay(chain, call);
         beforeHandle.accept(call);
         synchronized (this) {
             calls.add(call);
@@ -204,6 +258,20 @@ public final class FakeBinance implements Interceptor {
                 .code(reply.code).message(reply.code == 200 ? "OK" : "ERR")
                 .body(ResponseBody.create(reply.body, MediaType.parse("application/json")))
                 .build();
+    }
+
+    private void delay(Chain chain, Call call) throws IOException {
+        long millis = delayMillis.apply(call);
+        long deadline = System.nanoTime() + millis * 1_000_000;
+        while (millis > 0 && System.nanoTime() < deadline) {
+            if (!delayIgnoresCancel && chain.call().isCanceled()) throw new IOException("Canceled");
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+        }
     }
 
     /** 与币安一致：签名必须等于 signature 参数之前全部内容的 HMAC；不带签名的公开接口不校验 */
@@ -263,6 +331,8 @@ public final class FakeBinance implements Interceptor {
             JSONObject tick = new JSONObject().fluentPut("filterType", "PRICE_FILTER").fluentPut("tickSize", "0.01");
             JSONObject symbol = new JSONObject().fluentPut("symbol", p.get("symbol"))
                     .fluentPut("filters", JSONArray.of(lot, tick));
+            symbol.getJSONArray("filters").add(new JSONObject()
+                    .fluentPut("filterType", "MIN_NOTIONAL").fluentPut("notional", "5"));
             return Reply.ok(new JSONObject().fluentPut("symbols", JSONArray.of(symbol)));
         }
         if (path.endsWith("/premiumIndex")) {
@@ -281,16 +351,24 @@ public final class FakeBinance implements Interceptor {
             return new Reply(200, array.toString());
         }
         if (path.endsWith("/userTrades")) {
+            if (userTradesFail) throw new SocketTimeoutException("userTrades");
             JSONArray trades = new JSONArray();
             for (FakeOrder o : orders) {
                 if (o.orderId.equals(p.get("orderId")) && o.executed.signum() > 0) {
                     trades.add(new JSONObject().fluentPut("qty", o.executed.toPlainString())
                             .fluentPut("price", average(o).toPlainString())
-                            .fluentPut("commission", o.quote.multiply(feeRate).toPlainString())
+                            .fluentPut("commission", o.quote.multiply(o.resting ? makerFeeRate : feeRate).toPlainString())
                             .fluentPut("commissionAsset", "USDT"));
                 }
             }
             return new Reply(200, trades.toString());
+        }
+        if (path.endsWith("/openOrders")) {
+            JSONArray open = new JSONArray();
+            for (FakeOrder o : orders) {
+                if (o.working() && o.symbol.equals(p.get("symbol"))) open.add(json(o));
+            }
+            return new Reply(200, open.toString());
         }
         if (path.endsWith("/order") && call.method().equals("POST")) {
             return placeOrder(call);
@@ -319,6 +397,7 @@ public final class FakeBinance implements Interceptor {
 
     private Reply placeOrder(Call call) throws IOException {
         Map<String, String> p = call.params();
+        if ("GTX".equals(p.get("timeInForce"))) return placeResting(call);
         Plan plan = planner != null ? planner.apply(call) : (plans.isEmpty() ? defaultPlan : plans.poll());
         if (plan.kind() == Kind.TIMEOUT_LOST) throw new SocketTimeoutException("lost");
         if (plan.kind() == Kind.REJECT) return Reply.error(-2019, "Margin is insufficient.");
@@ -344,7 +423,25 @@ public final class FakeBinance implements Interceptor {
         if (closing) {
             BigDecimal held = hedge ? leg(order.symbol, positionSide) : leg(order.symbol, "BOTH").abs();
             if (order.quantity.compareTo(held) > 0) {
-                return Reply.error(-2022, "ReduceOnly Order is rejected.");
+                if (!shrinkOversize || held.signum() <= 0) return Reply.error(-2022, "ReduceOnly Order is rejected.");
+                order.quantity = held;
+            }
+            List<FakeOrder> occupying = orders.stream().filter(o -> o.resting && o.working()
+                    && o.symbol.equals(order.symbol) && o.positionSide.equals(order.positionSide)
+                    && o.side.equals(order.side)).toList();
+            BigDecimal free = occupying.stream().map(o -> o.quantity.subtract(o.executed))
+                    .reduce(held, BigDecimal::subtract);
+            if (!occupying.isEmpty() && order.quantity.compareTo(free) > 0) {
+                switch (occupancy) {
+                    case REJECT -> {
+                        return Reply.error(-2022, "ReduceOnly Order is rejected.");
+                    }
+                    case EXPIRE_RESTING -> occupying.forEach(o -> o.status = "EXPIRED");
+                    case SHRINK -> {
+                        if (free.signum() <= 0) return Reply.error(-2022, "ReduceOnly Order is rejected.");
+                        order.quantity = free;
+                    }
+                }
             }
         }
         orders.add(order);
@@ -367,6 +464,33 @@ public final class FakeBinance implements Interceptor {
         return Reply.ok(json(order));
     }
 
+    private Reply placeResting(Call call) throws IOException {
+        Map<String, String> p = call.params();
+        Kind kind = restingPlans.isEmpty() ? null : restingPlans.poll();
+        if (kind == Kind.TIMEOUT_LOST) throw new SocketTimeoutException("lost");
+        if (kind == Kind.REJECT) return Reply.error(-4164, "Order's notional must be no smaller than 5.");
+        FakeOrder order = new FakeOrder();
+        order.orderId = String.valueOf(++nextOrderId);
+        order.clientOrderId = p.get("newClientOrderId");
+        order.symbol = p.get("symbol");
+        order.side = p.get("side");
+        order.positionSide = p.getOrDefault("positionSide", "BOTH");
+        order.quantity = new BigDecimal(p.get("quantity"));
+        order.price = new BigDecimal(p.get("price"));
+        order.resting = true;
+        BigDecimal held = leg(order.symbol, order.positionSide).abs();
+        if (order.quantity.compareTo(held) > 0) return Reply.error(-2022, "ReduceOnly Order is rejected.");
+        boolean takes = "SELL".equals(order.side)
+                ? order.price.compareTo(price) <= 0 : order.price.compareTo(price) >= 0;
+        if (takes) {
+            if (!gtxExpires) return Reply.error(-5022, "Post Only order will be rejected.");
+            order.status = "EXPIRED";
+        }
+        orders.add(order);
+        if (kind == Kind.TIMEOUT_FILLED) throw new SocketTimeoutException("resting but no response");
+        return Reply.ok(json(order));
+    }
+
     private static BigDecimal portion(BigDecimal quantity, double fraction) {
         return quantity.multiply(BigDecimal.valueOf(fraction)).setScale(STEP.scale(), RoundingMode.DOWN);
     }
@@ -376,6 +500,12 @@ public final class FakeBinance implements Interceptor {
         legs.merge(order.symbol + ":" + order.positionSide, plus ? quantity : quantity.negate(), BigDecimal::add);
         order.executed = order.executed.add(quantity);
         order.quote = order.quote.add(quantity.multiply(order.price));
+        // 仓位归零后，交易所让挂着的只减仓单失效
+        if (!plus && leg(order.symbol, order.positionSide).signum() == 0) {
+            orders.stream().filter(o -> o != order && o.resting && o.working() && o.symbol.equals(order.symbol)
+                    && o.positionSide.equals(order.positionSide) && o.side.equals(order.side))
+                    .forEach(o -> o.status = "EXPIRED");
+        }
     }
 
     private static BigDecimal average(FakeOrder o) {

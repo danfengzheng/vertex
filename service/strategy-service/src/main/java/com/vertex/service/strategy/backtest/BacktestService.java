@@ -83,6 +83,10 @@ public class BacktestService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BinanceFuturesHistoryClient futuresHistoryClient;
 
+    /** 策略的止盈挂单开关；未注册时按关闭处理 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.service.strategy.mapper.StrategyTpMapper tpSwitchMapper;
+
     /**
      * AI 分析服务（vertex.ai.gemini.enabled=true 时才注册）。
      * null 时不影响缓存命中，只是不会触发批量 AI 分析。
@@ -144,18 +148,21 @@ public class BacktestService {
                     "TARGET 策略不支持指标回测，请使用目标档位回测接口（POST /admin/backtest/target）");
         }
         applyDefaults(config, strategy);
+        BacktestTakeProfitMaker.Plan maker = BacktestTakeProfitMaker.plan(config, strategy, tpSwitchMapper);
 
         // ── 缓存命中检查 ────────────────────────────────────────────
         // 只要 aiAnalysisStore 注册了就启用缓存（不依赖 AI 服务）。
         String cacheKey = null;
         boolean forceRefresh = Boolean.TRUE.equals(config.getForceRefresh());
         if (useCache && aiAnalysisStore != null) {
-            cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config));
+            cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config),
+                    maker.feeRate());
             if (!forceRefresh) {
                 BacktestResultVO cached = aiAnalysisStore.getBacktestResult(cacheKey);
                 // 合约数据当时不可用而退回现货价的结果不复用，重新尝试
                 if (cached != null && !SOURCE_SPOT_FALLBACK.equals(cached.getPriceSource())) {
                     cached.setCached(Boolean.TRUE);
+                    cached.setTpMakerNote(maker.note());
                     cached.setCacheKey(cacheKey);
                     if (cached.getCachedAt() == null) cached.setCachedAt(System.currentTimeMillis());
                     // 附带当前 AI 分析进度（如有）
@@ -285,8 +292,14 @@ public class BacktestService {
         BacktestFuturesData.FuturesData futures = loadFuturesData(strategy, config, mainKlines);
         BacktestFills fills = new BacktestFills(config.getSlippageRate(), futures.closes(), futures.funding(),
                 mainIntervalMillis);
+        BacktestTakeProfitMaker.Market makerMarket = maker.on()
+                ? BacktestTakeProfitMaker.load(futuresHistoryClient, futures, strategy, config.getStartTime(),
+                        mainKlines, Set.of(), maker.feeRate())
+                : null;
         BacktestResultVO result = simulateTrades(strategy, indicatorConfigs, exitConfigs,
-                mainKlines, allKlinesByInterval, config, mainRequired, fills);
+                mainKlines, allKlinesByInterval, config, mainRequired, fills, makerMarket);
+        if (makerMarket != null) describeMakerExits(result, config, makerMarket);
+        result.setTpMakerNote(maker.note());
         result.setPriceSource(futures.source());
         result.setPositionRatio(config.getPositionRatio());
         result.setFeeRate(config.getFeeRate());
@@ -296,7 +309,8 @@ public class BacktestService {
         if (repair.failed) {
             cacheKey = null;
         } else if (repair.changed && cacheKey != null) {
-            cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config));
+            cacheKey = BacktestCacheKey.compute(strategy, config, lastBarFingerprint(strategy, config),
+                    maker.feeRate());
         }
 
         // ── 缓存写入 + 异步 AI 批量分析 ───────────────────────────────
@@ -368,6 +382,23 @@ public class BacktestService {
         return k.getOpenTime() + ":" + (k.getClose() == null ? "" : k.getClose().stripTrailingZeros().toPlainString());
     }
 
+    /** 挂单回测时给每笔标明平仓方式和实际费率 */
+    private static void describeMakerExits(BacktestResultVO result, BacktestConfigDTO config,
+                                           BacktestTakeProfitMaker.Market maker) {
+        int fills = 0;
+        for (TradeRecord trade : result.getTrades()) {
+            if (BacktestTakeProfitMaker.MAKER.equals(trade.getExitMethod())) {
+                fills++;
+            } else {
+                trade.setExitMethod(BacktestTakeProfitMaker.TAKER);
+                trade.setExitFeeRate(config.getFeeRate());
+            }
+        }
+        result.setTpMaker(Boolean.TRUE);
+        result.setMakerFeeRate(maker.feeRate());
+        result.setTpMakerFills(fills);
+    }
+
     /** 合约策略加载合约收盘价和资金费率；不可用时退回现货价，并在结果中标明 */
     private BacktestFuturesData.FuturesData loadFuturesData(Strategy strategy, BacktestConfigDTO config,
                                                             List<KLine> mainKlines) {
@@ -398,7 +429,8 @@ public class BacktestService {
             Map<KLineInterval, List<KLine>> allKlinesByInterval,
             BacktestConfigDTO config,
             int mainRequiredDataPoints,
-            BacktestFills fills) {
+            BacktestFills fills,
+            BacktestTakeProfitMaker.Market maker) {
 
         int maxKlineHistory = properties.getEngine().getMaxKlineHistory();
         int warmup = properties.getEngine().getWarmupMultiplier();
@@ -635,7 +667,8 @@ public class BacktestService {
                 boolean stopHit = stopLossPrice != null && (isShortPos
                         ? currentKline.getHigh() != null && currentKline.getHigh().compareTo(stopLossPrice) >= 0
                         : currentKline.getLow()  != null && currentKline.getLow().compareTo(stopLossPrice)  <= 0);
-                boolean tpHit = !stopHit && takeProfitPrice != null && (isShortPos
+                // 挂单回测时不按现货价市价止盈，改在各项止损之后判断挂单是否成交
+                boolean tpHit = maker == null && !stopHit && takeProfitPrice != null && (isShortPos
                         ? currentKline.getLow()  != null && currentKline.getLow().compareTo(takeProfitPrice)  <= 0
                         : currentKline.getHigh() != null && currentKline.getHigh().compareTo(takeProfitPrice) >= 0);
 
@@ -926,6 +959,47 @@ public class BacktestService {
                                         tradingPausedUntilMs);
                             }
                         }
+                    }
+                }
+
+                // ── 止盈挂单成交（同一根 K 线内任何止损都优先）──────────────────
+                // 开仓在本轮循环靠后执行，开仓那根 K 线开仓前的高低价不会用到
+                if (!closedByStopOrTp && maker != null && takeProfitPrice != null) {
+                    boolean isShortTp = positionSide == PositionSide.SHORT;
+                    BigDecimal orderPrice = maker.price(takeProfitPrice, isShortTp);
+                    if (maker.crossed(currentKline.getOpenTime(), orderPrice, isShortTp)) {
+                        BigDecimal exitPrice = orderPrice.setScale(8, RoundingMode.HALF_UP);
+                        BigDecimal fee = position.multiply(exitPrice).multiply(maker.feeRate()).add(openFee);
+                        BigDecimal pnl = isShortTp
+                                ? position.multiply(entryPrice.subtract(exitPrice))
+                                : position.multiply(exitPrice.subtract(entryPrice));
+                        BigDecimal profit = pnl.subtract(fee).subtract(fundingPaid);
+                        BigDecimal profitPct = marginPaid.compareTo(BigDecimal.ZERO) > 0
+                                ? profit.divide(marginPaid, 6, RoundingMode.HALF_UP).multiply(new BigDecimal("100"))
+                                : BigDecimal.ZERO;
+                        trades.add(TradeRecord.builder()
+                                .entryTime(entryTime).exitTime(currentKline.getOpenTime())
+                                .type(isShortTp ? "SHORT" : "LONG")
+                                .entryPrice(entryPrice.setScale(8, RoundingMode.HALF_UP))
+                                .exitPrice(exitPrice)
+                                .quantity(position.setScale(8, RoundingMode.HALF_UP))
+                                .profit(profit.setScale(2, RoundingMode.HALF_UP))
+                                .profitPercent(profitPct.setScale(2, RoundingMode.HALF_UP))
+                                .fee(fee.setScale(4, RoundingMode.HALF_UP))
+                                .funding(fundingPaid.setScale(4, RoundingMode.HALF_UP))
+                                .exitReason("TAKE_PROFIT")
+                                .exitMethod(BacktestTakeProfitMaker.MAKER)
+                                .exitFeeRate(maker.feeRate())
+                                .build());
+                        capital      = capital.add(marginPaid).add(profit);
+                        marginPaid   = BigDecimal.ZERO; position = BigDecimal.ZERO;
+                        inPosition   = false; positionSide = null;
+                        stopLossPrice = null; takeProfitPrice = null;
+                        stopLossStage = null; highestPrice = null;
+                        peakPrice     = null; openBarCount  = 0;
+                        superTrendStopLossPrice = null;
+                        initialPosition = BigDecimal.ZERO; initialMargin = BigDecimal.ZERO; takeProfitStage = 0;
+                        closedByStopOrTp = true;
                     }
                 }
             }

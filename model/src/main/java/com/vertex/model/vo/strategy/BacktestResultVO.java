@@ -74,6 +74,14 @@ public class BacktestResultVO implements Serializable {
     private BigDecimal feeRate;
     private BigDecimal slippageRate;
 
+    /** 本次按止盈挂单回测时为 true，否则为空；以下两项同样只在挂单回测时有值 */
+    private Boolean tpMaker;
+    private BigDecimal makerFeeRate;
+    /** 挂单成交的止盈笔数 */
+    private Integer tpMakerFills;
+    /** 策略开关开着但本次没按挂单回测的原因 */
+    private String tpMakerNote;
+
     /** 交易记录列表 */
     private List<TradeRecord> trades;
 
@@ -118,6 +126,9 @@ public class BacktestResultVO implements Serializable {
         private BigDecimal funding;
         /** 平仓原因：SIGNAL | STOP_LOSS | TAKE_PROFIT | END_OF_BACKTEST */
         private String exitReason;
+        /** 平仓方式 MAKER / TAKER 和该笔平仓费率；只在挂单回测时有值 */
+        private String exitMethod;
+        private BigDecimal exitFeeRate;
     }
 
     @Data

@@ -58,4 +58,7 @@ public class TargetBacktestConfigDTO implements Serializable {
     /** 初始资金，默认 10000 USDT */
     @DecimalMin(value = "0", inclusive = false, message = "初始资金必须大于 0")
     private BigDecimal initialCapital = new BigDecimal("10000");
+
+    /** 慢腿回测不支持止盈挂单，传 true 时报错而不是忽略 */
+    private Boolean tpMaker;
 }

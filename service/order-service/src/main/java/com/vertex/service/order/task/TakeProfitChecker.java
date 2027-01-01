@@ -35,6 +35,9 @@ public class TakeProfitChecker {
     private final StrategyRefMapper strategyRefMapper;
     private final TradingProperties tradingProperties;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.service.order.service.impl.TpMakerService tpMaker;
+
     /** positionId → 最近一次止盈平仓尝试。与止损的重试间隔相互独立，止盈失败不会推迟止损 */
     private final Map<Long, Attempt> lastAttempt = new HashMap<>();
 
@@ -59,6 +62,8 @@ public class TakeProfitChecker {
         if (takeProfit == null || !reached(takeProfit, currentPrice, bestPrice, isShort)) {
             return false;
         }
+        // 止盈挂单刚核实有效时由它成交，否则按市价止盈
+        if (tpMaker != null && tpMaker.covers(position)) return false;
         log.info("[TP] Take profit triggered: {} {} side={} currentPrice={} bestPrice={} takeProfit={}",
                 position.getExchange(), position.getSymbol(), position.getSide(),
                 currentPrice, bestPrice, takeProfit);

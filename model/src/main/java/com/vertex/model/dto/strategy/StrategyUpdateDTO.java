@@ -119,4 +119,9 @@ public class StrategyUpdateDTO {
     private Integer emaTrailLookback;
     private BigDecimal emaTrailBufferPct;
     private Integer emaTrailingEnabled;
+
+    /** 合约实盘：把固定止盈改成挂单（只做 maker）。null=不修改（新建时即关闭） */
+    private Boolean tpMakerEnabled;
+    /** 挂单费率，仅在取不到成交明细时用于估算；null=不修改（默认 0.0002） */
+    private java.math.BigDecimal tpMakerFeeRate;
 }

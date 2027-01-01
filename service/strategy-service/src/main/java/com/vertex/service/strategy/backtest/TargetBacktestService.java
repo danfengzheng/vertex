@@ -130,6 +130,9 @@ public class TargetBacktestService {
     public TargetBacktestResultVO runTargetBacktest(TargetBacktestConfigDTO config) {
         String exchange = resolveExchange(config == null ? null : config.getExchange());
         SlowParams params = validateSlow(config, exchange);
+        if (Boolean.TRUE.equals(config.getTpMaker())) {
+            throw paramError("慢腿（TARGET 档位）回测不支持止盈挂单");
+        }
         String symbol = config.getSymbol().trim();
         MarketData data = loadMarketData(exchange, symbol, params.startTime(), params.endTime());
         TargetBacktestResultVO result = simulateSlow(data.bars(), data.previousBar(),
@@ -197,6 +200,8 @@ public class TargetBacktestService {
         fastConfig.setPositionRatio(config.getFastPositionRatio());
         fastConfig.setFeeRate(config.getFastFeeRate());
         fastConfig.setSlippageRate(config.getFastSlippageRate());
+        fastConfig.setTpMaker(config.getTpMaker());
+        fastConfig.setMakerFeeRate(config.getMakerFeeRate());
         fastConfig.setEnableAiAnalysis(Boolean.FALSE);
         fastConfig.setForceRefresh(Boolean.TRUE);
         BacktestService.applyDefaults(fastConfig, strategy);
@@ -211,6 +216,10 @@ public class TargetBacktestService {
 
         List<TradeRecord> fastTrades = List.of();
         String fastSource = null;
+        BacktestResultVO fastRun = null;
+        if (fastPositionRatio.signum() == 0 && Boolean.TRUE.equals(config.getTpMaker())) {
+            throw paramError("快腿仓位为 0，没有可按止盈挂单回测的交易");
+        }
         if (fastPositionRatio.signum() > 0) {
             // 快腿仓位为 0 时不重放快腿，等价于只有慢腿；只有实际启用快腿时才校验其数据与来源
             // 无明显杠杆（<=1）的现货快腿来源为 SPOT，合并回测不支持
@@ -221,6 +230,7 @@ public class TargetBacktestService {
                 throw paramError("合并回测暂不支持快腿分阶段止盈");
             }
             BacktestResultVO fastResult = backtestService.runBacktestUncached(fastConfig);
+            fastRun = fastResult;
             if (fastResult.getTrades() != null) {
                 for (TradeRecord t : fastResult.getTrades()) {
                     if (t.getExitReason() != null && t.getExitReason().startsWith("TAKE_PROFIT_")) {
@@ -258,7 +268,16 @@ public class TargetBacktestService {
         result.setStrategyId(strategy.getId());
         result.setStrategyName(strategy.getName());
         result.setFilledBars(data.filledBars());
+        describeFastMaker(result, fastRun);
         return result;
+    }
+
+    static void describeFastMaker(CombinedBacktestResultVO result, BacktestResultVO fast) {
+        if (fast == null) return;
+        result.setTpMaker(fast.getTpMaker());
+        result.setMakerFeeRate(fast.getMakerFeeRate());
+        result.setTpMakerFills(fast.getTpMakerFills());
+        result.setTpMakerNote(fast.getTpMakerNote());
     }
 
     // ─── 参数校验与数据加载 ──────────────────────────────────────────────
@@ -766,7 +785,9 @@ public class TargetBacktestService {
                     BigDecimal pnl = fastSide > 0
                             ? fastQty.multiply(exitPrice.subtract(fastAvg))
                             : fastQty.multiply(fastAvg.subtract(exitPrice));
-                    BigDecimal closeFee = fastQty.multiply(exitPrice).multiply(p.fastFeeRate());
+                    // 挂单回测的交易带各自的平仓费率
+                    BigDecimal closeFee = fastQty.multiply(exitPrice).multiply(
+                            trade.getExitFeeRate() != null ? trade.getExitFeeRate() : p.fastFeeRate());
                     sharedRealized = sharedRealized.add(pnl).subtract(closeFee);
                     fastGross = fastGross.add(pnl);
                     fastFee = fastFee.add(closeFee);
@@ -850,7 +871,9 @@ public class TargetBacktestService {
                             BigDecimal pnl = fastSide > 0
                                     ? fastQty.multiply(exitPrice.subtract(fastAvg))
                                     : fastQty.multiply(fastAvg.subtract(exitPrice));
-                            BigDecimal closeFee = fastQty.multiply(exitPrice).multiply(p.fastFeeRate());
+                            // 挂单回测的交易带各自的平仓费率
+                            BigDecimal closeFee = fastQty.multiply(exitPrice).multiply(
+                                    trade.getExitFeeRate() != null ? trade.getExitFeeRate() : p.fastFeeRate());
                             sharedRealized = sharedRealized.add(pnl).subtract(closeFee);
                             fastGross = fastGross.add(pnl);
                             fastFee = fastFee.add(closeFee);

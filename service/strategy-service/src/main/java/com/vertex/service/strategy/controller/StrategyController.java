@@ -29,6 +29,28 @@ public class StrategyController {
     private final IStrategyService strategyService;
     private final TargetLiveProperties targetLiveProperties;
 
+    /** 与交易模块读同一个配置项 */
+    @org.springframework.beans.factory.annotation.Value("${vertex.trading.tp-maker-live-enabled:false}")
+    private boolean tpMakerLiveEnabled;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.service.strategy.mapper.StrategyTpMapper strategyTpMapper;
+
+    @RequiresPermission("strategy:config")
+    @GetMapping("/tp-maker-status")
+    @Operation(summary = "止盈挂单状态", description = "全局闸门是否打开、V57 是否已执行")
+    public Result<java.util.Map<String, Boolean>> tpMakerStatus() {
+        boolean installed = strategyTpMapper != null;
+        if (installed) {
+            try {
+                strategyTpMapper.selectById(-1L);
+            } catch (org.springframework.jdbc.BadSqlGrammarException e) {
+                installed = false;
+            }
+        }
+        return Result.success(java.util.Map.of("liveEnabled", tpMakerLiveEnabled, "installed", installed));
+    }
+
     @RequiresPermission("strategy:config")
     @GetMapping("/target-live-status")
     @Operation(summary = "TARGET 实盘开关状态", description = "返回当前是否允许 TARGET 策略走合约实盘")

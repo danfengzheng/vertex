@@ -25,6 +25,7 @@ import static com.vertex.service.strategy.backtest.TargetBacktestServiceSlowTest
 import static com.vertex.service.strategy.backtest.TargetBacktestServiceSlowTest.assertRecord;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
 
 /** 合并回测手算用例：一多一空、共用权益、同刻顺序、两腿盈亏拆分与参数校验 */
@@ -209,6 +210,69 @@ class TargetBacktestServiceCombinedTest {
         when(backtest.runBacktestUncached(any())).thenReturn(fastResult);
         assertTrue(assertThrows(BizException.class, () -> service.runCombinedBacktest(combined))
                 .getMessage().contains("分阶段止盈"));
+    }
+
+    @Test
+    void makerExitOfFastLegIsChargedItsOwnFee() {
+        Fixture f = new Fixture(0L);
+        f.previous(100, 100);
+        for (int i = 0; i < 48; i++) f.bar(i * M5, 100, 100, 100, 100, 100);
+        f.targets.put(0L, 0);
+        TradeRecord.TradeRecordBuilder trade = TradeRecord.builder().type("LONG").entryTime(M5).exitTime(3 * M5)
+                .entryPrice(bd(100)).exitPrice(bd(100)).exitReason("TAKE_PROFIT");
+        TargetBacktestService.SlowParams slow = slowParams(0L, H4, "0", 1, "0", "0", "0", "10000");
+        BigDecimal taker = simulate(f, H4, List.of(trade.build()), slow, "0.5", 2, "0.001", "0").getFastFee();
+        BigDecimal maker = simulate(f, H4, List.of(trade.exitFeeRate(bd("0.0002")).build()), slow,
+                "0.5", 2, "0.001", "0").getFastFee();
+        assertMoney("19.58", taker);   // 名义 9790.2（含实盘 0.98 余量）：开 0.001 + 平 0.001
+        assertMoney("11.75", maker);   // 平仓改按 0.0002
+    }
+
+    @Test
+    void makerRequestIsPassedToTheFastLegOrRejected() {
+        StrategyMapper mapper = mock(StrategyMapper.class);
+        BacktestService backtest = mock(BacktestService.class);
+        TargetBacktestService service = new TargetBacktestService(mock(KLineStore.class), backtest, mapper);
+        Strategy strategy = new Strategy();
+        strategy.setId(1L);
+        strategy.setExchange("binance");
+        strategy.setSymbol("ETHUSDT");
+        strategy.setInterval(KLineInterval.M5);
+        strategy.setLeverage(2);
+        strategy.setPositionRatio(bd("0.5"));
+        when(mapper.selectById(1L)).thenReturn(strategy);
+
+        CombinedBacktestConfigDTO c = combinedConfig(0L, H4);
+        c.setTpMaker(true);
+        c.setMakerFeeRate(bd("0.0001"));
+        when(backtest.runBacktestUncached(any())).thenThrow(new IllegalStateException("captured"));
+        assertThrows(IllegalStateException.class, () -> service.runCombinedBacktest(c));
+        verify(backtest).runBacktestUncached(argThat(fast ->
+                Boolean.TRUE.equals(fast.getTpMaker()) && bd("0.0001").equals(fast.getMakerFeeRate())));
+
+        c.setFastPositionRatio(bd("0"));
+        assertTrue(assertThrows(BizException.class, () -> service.runCombinedBacktest(c))
+                .getMessage().contains("止盈挂单"));
+
+        TargetBacktestConfigDTO slow = new TargetBacktestConfigDTO();
+        slow.setSymbol("ETHUSDT");
+        slow.setStartTime(0L);
+        slow.setEndTime(H4);
+        slow.setPositionRatio(bd("0.5"));
+        slow.setLeverage(1);
+        slow.setTpMaker(true);
+        assertTrue(assertThrows(BizException.class, () -> service.runTargetBacktest(slow))
+                .getMessage().contains("止盈挂单"));
+    }
+
+    @Test
+    void combinedResultCarriesFastLegMakerInfo() {
+        CombinedBacktestResultVO r = CombinedBacktestResultVO.builder().build();
+        TargetBacktestService.describeFastMaker(r, BacktestResultVO.builder()
+                .tpMaker(true).makerFeeRate(bd("0.0002")).tpMakerFills(3).tpMakerNote("n").build());
+        assertEquals(Boolean.TRUE, r.getTpMaker());
+        assertEquals(3, r.getTpMakerFills());
+        assertEquals("n", r.getTpMakerNote());
     }
 
     private static CombinedBacktestConfigDTO combinedConfig(long start, long end) {

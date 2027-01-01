@@ -90,6 +90,10 @@ public class TradeExecutionService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private LiveTargetRebalanceService liveTargetRebalanceService;
 
+    /** 合约实盘止盈挂单（可选）：平仓前撤单 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private TpMakerService tpMaker;
+
     /**
      * 同一策略的委托必须串行执行，防止并发导致重复开仓。
      */
@@ -476,7 +480,7 @@ public class TradeExecutionService {
 
     private void close(Position position, boolean manual) {
         ReentrantLock lock = positionCloseLocks.computeIfAbsent(position.getId(), id -> new ReentrantLock(true));
-        if (!lock.tryLock()) {
+        if (!lock.tryLock() && !lockAfterTpBooking(lock, position.getId())) {
             log.info("[Close] Position {} is already being closed by another thread, skipping duplicate close",
                     position.getId());
             return;
@@ -486,6 +490,25 @@ public class TradeExecutionService {
         } finally {
             lock.unlock();
         }
+    }
+
+    /** 挂单成交正在入账时持锁只有毫秒级，短暂等待，避免止损推迟一个周期 */
+    private boolean lockAfterTpBooking(ReentrantLock lock, Long positionId) {
+        if (tpMaker == null || !tpMaker.isBooking(positionId)) return false;
+        try {
+            return lock.tryLock(1, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** 止盈挂单成交入账之后：平完则撤掉剩余的开仓挂单，并发成交通知 */
+    void afterTakeProfitFill(Order order, boolean closed) {
+        if (closed && order.getStrategyId() != null) {
+            cancelResting(order.getStrategyId(), order.getSide() == OrderSide.BUY ? OrderSide.SELL : OrderSide.BUY);
+        }
+        compositeTradeNotifier.notifyOrderFilled(order);
     }
 
     /**
@@ -587,6 +610,7 @@ public class TradeExecutionService {
                 closeQty, order.isReduceOnly());
 
         doExecute(order, null);
+        if (tpMaker != null) tpMaker.syncIfFilledByTp(position, order);
         if (isFutures) afterFullClose(position, order);
         else if (manual) throwIfNotSold(order);
     }
@@ -1123,6 +1147,7 @@ public class TradeExecutionService {
         if (!settled) return;
         unconfirmedAlerted.remove(order.getId());
         bookPendingFee(order);
+        if (tpMaker != null) tpMaker.nudge();
         if (notify) compositeTradeNotifier.notifyOrderFilled(order);
     }
 
@@ -2021,6 +2046,8 @@ public class TradeExecutionService {
                 return false;
             }
         }
+        // 先撤止盈挂单并结清已成交部分，再读数量下市价单
+        if (tpMaker != null) tpMaker.release(position);
         Position fresh = positionManagementService.getById(position.getId());
         if (fresh == null || fresh.getStatus() != PositionStatus.OPEN) {
             log.info("[Close] Position {} already closed", position.getId());

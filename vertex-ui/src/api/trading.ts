@@ -88,6 +88,9 @@ export interface PositionVO {
   takeProfitStage?: number;
   /** 持仓建立时原始数量，用于前端展示「累计平仓百分比 = (initialQuantity - quantity) / initialQuantity」 */
   initialQuantity?: string;
+  /** 止盈挂单状态；不适用的持仓没有 */
+  tpOrderStatus?: 'RESTING' | 'MARKET' | 'ABNORMAL' | null;
+  tpOrderReason?: 'GATE_OFF' | 'NOT_RESTING' | 'UNKNOWN' | 'QUANTITY_MISMATCH' | 'REJECTED' | null;
   createTime: string;
   updateTime: string;
 }

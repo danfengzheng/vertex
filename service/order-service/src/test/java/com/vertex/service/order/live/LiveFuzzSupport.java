@@ -58,9 +58,18 @@ final class LiveFuzzSupport {
 
     static void finishWorking(LiveTestBase test, Random r) {
         for (var order : List.copyOf(test.fake.orders)) {
-            boolean working = order.status.equals("NEW") || order.status.equals("PARTIALLY_FILLED");
+            boolean working = order.working() && !order.resting;
             if (working && (r == null || r.nextInt(2) == 0)) {
                 test.fake.finish(order.clientOrderId, r == null || r.nextBoolean() ? "FILLED" : "EXPIRED", 1.0);
+            }
+        }
+    }
+
+    /** 只推进市价单（止盈挂单的成交由调用方控制） */
+    static void finishWorkingMarket(LiveTestBase test, Random r) {
+        for (var order : List.copyOf(test.fake.orders)) {
+            if (!order.resting && order.working() && r.nextInt(2) == 0) {
+                test.fake.finish(order.clientOrderId, r.nextBoolean() ? "FILLED" : "EXPIRED", 1.0);
             }
         }
     }

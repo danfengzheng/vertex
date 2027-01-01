@@ -190,3 +190,38 @@ CREATE TABLE IF NOT EXISTS stg_target_rebalance (
     create_time DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_strategy_bar (strategy_id, bar_time)
 );
+
+CREATE TABLE IF NOT EXISTS stg_strategy_tp (
+    strategy_id BIGINT NOT NULL PRIMARY KEY,
+    enabled TINYINT NOT NULL DEFAULT 0,
+    maker_fee_rate DECIMAL(10,6) NOT NULL DEFAULT 0.000200,
+    enabled_at_ms BIGINT DEFAULT NULL,
+    update_time DATETIME DEFAULT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trd_tp_order (
+    id BIGINT NOT NULL PRIMARY KEY,
+    position_id BIGINT NOT NULL,
+    strategy_id BIGINT NOT NULL,
+    account_id BIGINT NOT NULL,
+    symbol VARCHAR(40) NOT NULL,
+    side VARCHAR(8) NOT NULL,
+    client_order_id VARCHAR(40) NOT NULL,
+    exchange_order_id VARCHAR(64) DEFAULT NULL,
+    price DECIMAL(30,10) NOT NULL,
+    quantity DECIMAL(30,10) NOT NULL,
+    step_size DECIMAL(30,10) NOT NULL,
+    booked_qty DECIMAL(30,10) NOT NULL DEFAULT 0,
+    booked_quote DECIMAL(36,12) NOT NULL DEFAULT 0,
+    booked_fee DECIMAL(30,10) NOT NULL DEFAULT 0,
+    fee_pending TINYINT NOT NULL DEFAULT 0,
+    fee_order_id BIGINT DEFAULT NULL,
+    state VARCHAR(16) NOT NULL,
+    exchange_status VARCHAR(20) DEFAULT NULL,
+    message VARCHAR(255) DEFAULT NULL,
+    active_flag TINYINT DEFAULT NULL,
+    create_time DATETIME NOT NULL,
+    update_time DATETIME NOT NULL,
+    UNIQUE KEY uk_tp_client_order (client_order_id),
+    UNIQUE KEY uk_tp_position_active (position_id, active_flag)
+);

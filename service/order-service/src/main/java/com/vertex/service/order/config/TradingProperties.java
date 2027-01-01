@@ -38,6 +38,9 @@ public class TradingProperties {
     /** 两次推送之间触及止盈价后又回落时，最新价距止盈价不超过此百分比才平仓（0.1 = 0.1%） */
     private java.math.BigDecimal realtimeTpMaxPullbackPct = new java.math.BigDecimal("0.1");
 
+    /** 合约实盘“止盈改挂单”的全局闸门，默认关闭；关闭时不新挂，已有的撤掉 */
+    private boolean tpMakerLiveEnabled = false;
+
     /** 币安配置 */
     private Binance binance = new Binance();
 

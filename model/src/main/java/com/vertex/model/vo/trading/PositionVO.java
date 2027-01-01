@@ -62,6 +62,11 @@ public class PositionVO implements Serializable {
     /** 持仓建立时原始数量，用于前端展示「累计平仓百分比 = (initialQuantity - quantity) / initialQuantity」 */
     private BigDecimal initialQuantity;
 
+    // ─── 止盈挂单状态（不适用的持仓为空） ───────────────────────────
+    /** RESTING 止盈挂单中 / MARKET 市价止盈 / ABNORMAL 异常 */
+    private String tpOrderStatus;
+    private String tpOrderReason;
+
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 }

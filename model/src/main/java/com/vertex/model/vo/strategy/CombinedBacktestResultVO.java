@@ -59,6 +59,12 @@ public class CombinedBacktestResultVO implements Serializable {
     private Integer fastLeverage;
     private BigDecimal fastFeeRate;
 
+    /** 快腿按止盈挂单回测时为 true；含义同 {@link BacktestResultVO} 的同名字段 */
+    private Boolean tpMaker;
+    private BigDecimal makerFeeRate;
+    private Integer tpMakerFills;
+    private String tpMakerNote;
+
     private BigDecimal slowPositionRatio;
     private Integer slowLeverage;
     private BigDecimal slowFeeRate;

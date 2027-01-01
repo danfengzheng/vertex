@@ -55,6 +55,12 @@ public class CombinedBacktestConfigDTO implements Serializable {
     @DecimalMax(value = "1", message = "快腿滑点不能大于 1")
     private BigDecimal fastSlippageRate;
 
+    /** 快腿止盈按挂单回测，含义同 {@link BacktestConfigDTO#getTpMaker()} */
+    private Boolean tpMaker;
+
+    /** 快腿挂单手续费率 0～0.01 */
+    private BigDecimal makerFeeRate;
+
     /** 慢腿仓位比例 0～1 */
     @NotNull(message = "慢腿仓位比例不能为空")
     @DecimalMin(value = "0", message = "慢腿仓位比例不能小于 0")

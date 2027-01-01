@@ -184,6 +184,9 @@ export interface StrategyVO {
   moveStopToBreakevenAfterStage?: number;
   createTime: string;
   updateTime: string;
+  /** 止盈挂单开关 */
+  tpMakerEnabled?: boolean | null;
+  tpMakerFeeRate?: number | string | null;
 }
 
 /** 信号 VO */
@@ -266,6 +269,8 @@ export interface StrategyCreateDTO {
   takeProfitSize3?: number;
   /** 触发指定档后将止损上移到入场价：1/2/3；0/null=不启用 */
   moveStopToBreakevenAfterStage?: number;
+  tpMakerEnabled?: boolean;
+  tpMakerFeeRate?: number;
 }
 
 /** 策略更新结果；confirmRequired 时后端尚未保存 */
@@ -341,6 +346,9 @@ export interface StrategyUpdateDTO {
   takeProfitSize3?: number;
   /** 触发指定档后将止损上移到入场价：1/2/3；0/null=不启用 */
   moveStopToBreakevenAfterStage?: number;
+  /** 不传 = 不修改 */
+  tpMakerEnabled?: boolean;
+  tpMakerFeeRate?: number;
 }
 
 /** 策略查询参数 */
@@ -376,6 +384,9 @@ export interface BacktestConfigDTO {
   enableAiAnalysis?: boolean;
   /** 强制重跑，忽略 RocksDB 缓存 */
   forceRefresh?: boolean;
+  /** 止盈按挂单回测；不传 = 跟随策略开关 */
+  tpMaker?: boolean;
+  makerFeeRate?: number;
 }
 
 /** 交易记录 */
@@ -394,6 +405,9 @@ export interface TradeRecord {
   funding?: string | null;
   /** 平仓原因：SIGNAL | STOP_LOSS | TAKE_PROFIT | MAX_BARS | INDICATOR_EXIT | END_OF_BACKTEST */
   exitReason?: string;
+  /** 仅挂单回测时有：MAKER / TAKER 和该笔平仓费率 */
+  exitMethod?: 'MAKER' | 'TAKER' | null;
+  exitFeeRate?: string | number | null;
 }
 
 /** 资金曲线数据点 */
@@ -437,6 +451,10 @@ export interface BacktestResultVO {
   cachedAt?: number | string | null;
   /** AI 分析状态 */
   aiAnalysisStatus?: 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | null;
+  tpMaker?: boolean | null;
+  makerFeeRate?: string | number | null;
+  tpMakerFills?: number | null;
+  tpMakerNote?: string | null;
 }
 
 /** 4h 趋势分档策略的档位状态 */
@@ -524,6 +542,8 @@ export interface CombinedBacktestConfigDTO {
   feeRate?: number;
   slippageRate?: number;
   stopLossRatio?: number | null;
+  tpMaker?: boolean;
+  makerFeeRate?: number;
 }
 
 /** 回测调仓/平仓记录 */
@@ -600,6 +620,10 @@ export interface CombinedBacktestResultVO {
   filledBars?: number | null;
   slowRebalances: TargetRebalanceRecord[];
   dailyEquity: EquityPoint[];
+  tpMaker?: boolean | null;
+  makerFeeRate?: string | number | null;
+  tpMakerFills?: number | null;
+  tpMakerNote?: string | null;
 }
 
 /** 策略管理 API */
@@ -631,6 +655,10 @@ export const strategyApi = {
   /** TARGET 实盘开关状态（开关打开时 TARGET 才能选实盘） */
   targetLiveStatus: (): Promise<ApiResponse<{ enabled: boolean }>> =>
     request.get('/strategy/target-live-status'),
+
+  /** 止盈挂单：全局闸门是否打开、数据库脚本是否已执行 */
+  tpMakerStatus: (): Promise<ApiResponse<{ liveEnabled: boolean; installed: boolean }>> =>
+    request.get('/strategy/tp-maker-status'),
 
   /** 4h 趋势分档策略：当前档位状态（其他类型会返回明确错误） */
   targetState: (id: string): Promise<ApiResponse<TargetStateVO>> =>

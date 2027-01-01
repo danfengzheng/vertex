@@ -25,6 +25,8 @@ import { KLINE_INTERVAL_LABELS, KLineInterval } from '../../api/quote';
 import { exchangeAccountApi, ExchangeAccountVO, MarketType } from '../../api/trading';
 import { symbolApi, ExchangeSymbolVO } from '../../api/symbol';
 import { BacktestPanel } from './BacktestPanel';
+import { TpMakerFields } from './TpMakerFields';
+import { tpMakerBlockReason, type TpMakerStatus } from './tpMaker';
 import { TargetDetailModal } from './TargetDetailModal';
 import { TargetBacktestPanel } from './TargetBacktestPanel';
 
@@ -525,6 +527,7 @@ export const StrategyConfig = () => {
   const [autoTradeEnabled, setAutoTradeEnabled] = useState(false);
   const [positionSizingMode, setPositionSizingMode] = useState<string>('FIXED');
   const [targetLiveEnabled, setTargetLiveEnabled] = useState(false);
+  const [tpMakerStatus, setTpMakerStatus] = useState<TpMakerStatus>(null);
   // 跟随表单值：编辑已有实盘策略、重置表单时都要正确
   const executionMode = Form.useWatch('executionMode', form);
   const [accounts, setAccounts] = useState<ExchangeAccountVO[]>([]);
@@ -605,6 +608,9 @@ export const StrategyConfig = () => {
     strategyApi.targetLiveStatus()
       .then((res) => setTargetLiveEnabled(!!res.data?.enabled))
       .catch(() => setTargetLiveEnabled(false));
+    strategyApi.tpMakerStatus()
+      .then((res) => setTpMakerStatus(res.data ?? null))
+      .catch(() => setTpMakerStatus(null));
   }, []);
 
   const handleCreate = () => {
@@ -695,6 +701,8 @@ export const StrategyConfig = () => {
         initialCapital: record.initialCapital,
         stopLossPct: record.stopLossPct,
         takeProfitPct: record.takeProfitPct,
+        tpMakerEnabled: !!record.tpMakerEnabled,
+        tpMakerFeeRate: record.tpMakerFeeRate ?? undefined,
         feeRate: record.feeRate,
         leverage: record.leverage || 1,
         marginType: record.marginType || 'ISOLATED',
@@ -929,6 +937,8 @@ export const StrategyConfig = () => {
 
       if (values.strategyType === 'TARGET') {
         const payload = buildTargetPayload(values as Record<string, unknown>, editingId);
+        // TARGET 不支持止盈挂单：从信号策略改过来时一并关掉
+        if (editingId && editingRecord?.tpMakerEnabled) payload.tpMakerEnabled = false;
         if (editingId) {
           await saveTargetUpdate(payload);
           return;
@@ -944,6 +954,14 @@ export const StrategyConfig = () => {
       // 表单新增的 strategyType 不放进 SIGNAL 的提交内容（编辑时只有从 TARGET 改回 SIGNAL 才显式发送）
       const signalValues: Record<string, unknown> = { ...(values as Record<string, unknown>) };
       delete signalValues.strategyType;
+      // 开关置灰时界面显示为关：原来开着的就明确关掉，否则不发送（后端按不修改处理）。
+      // 输入框没渲染时（自动交易关闭）validateFields 不返回该字段，同样不修改
+      if ('tpMakerEnabled' in signalValues
+          && tpMakerBlockReason(form.getFieldsValue(true), accounts, tpMakerStatus)) {
+        if (editingRecord?.tpMakerEnabled) signalValues.tpMakerEnabled = false;
+        else delete signalValues.tpMakerEnabled;
+        delete signalValues.tpMakerFeeRate;
+      }
       const convertingFromTarget = !!editingId && editingRecord?.strategyType === 'TARGET';
       if (editingId) {
         // 可清空的数字字段：用户清空输入后值为 undefined，JSON.stringify 会将其忽略，
@@ -2109,6 +2127,8 @@ export const StrategyConfig = () => {
                   <Switch />
                 </Form.Item>
               </Space>
+
+              <TpMakerFields form={form} accounts={accounts} status={tpMakerStatus} />
 
               <Divider titlePlacement="left" style={{ marginTop: 8 }}>
                 {t('text.trading.stagedTakeProfit')}
