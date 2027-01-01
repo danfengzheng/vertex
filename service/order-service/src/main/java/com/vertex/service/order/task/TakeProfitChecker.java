@@ -31,6 +31,10 @@ import java.util.stream.Collectors;
 @ConditionalOnProperty(prefix = "vertex.trading", name = "enabled", havingValue = "true")
 public class TakeProfitChecker {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private final TradeExecutionService tradeExecutionService;
     private final StrategyRefMapper strategyRefMapper;
     private final TradingProperties tradingProperties;
@@ -87,7 +91,8 @@ public class TakeProfitChecker {
         }
         boolean touched = isShort ? bestPrice.compareTo(trigger) <= 0 : bestPrice.compareTo(trigger) >= 0;
         if (!touched) return false;
-        BigDecimal maxPullback = trigger.multiply(tradingProperties.getRealtimeTpMaxPullbackPct())
+        BigDecimal maxPullback = trigger.multiply(tradingConfig.current()
+                        .realtimeTpMaxPullbackPct(tradingProperties.getRealtimeTpMaxPullbackPct()))
                 .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
         return currentPrice.subtract(trigger).abs().compareTo(maxPullback) <= 0;
     }

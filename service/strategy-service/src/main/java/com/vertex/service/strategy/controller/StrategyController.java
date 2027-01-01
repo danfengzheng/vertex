@@ -26,6 +26,10 @@ import com.vertex.common.core.annotation.RequiresPermission;
 @RequiredArgsConstructor
 public class StrategyController {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private final IStrategyService strategyService;
     private final TargetLiveProperties targetLiveProperties;
 
@@ -48,14 +52,16 @@ public class StrategyController {
                 installed = false;
             }
         }
-        return Result.success(java.util.Map.of("liveEnabled", tpMakerLiveEnabled, "installed", installed));
+        return Result.success(java.util.Map.of("liveEnabled", tradingConfig.current().tpMakerLive(tpMakerLiveEnabled),
+                "installed", installed));
     }
 
     @RequiresPermission("strategy:config")
     @GetMapping("/target-live-status")
     @Operation(summary = "TARGET 实盘开关状态", description = "返回当前是否允许 TARGET 策略走合约实盘")
     public Result<java.util.Map<String, Boolean>> targetLiveStatus() {
-        return Result.success(java.util.Map.of("enabled", targetLiveProperties.isTargetLiveEnabled()));
+        return Result.success(java.util.Map.of("enabled",
+                tradingConfig.current().targetLive(targetLiveProperties.isTargetLiveEnabled())));
     }
 
     @RequiresPermission("strategy:config")

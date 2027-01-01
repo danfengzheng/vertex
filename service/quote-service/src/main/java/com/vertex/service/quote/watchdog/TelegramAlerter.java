@@ -1,6 +1,8 @@
 package com.vertex.service.quote.watchdog;
 
 import com.alibaba.fastjson2.JSONObject;
+import com.vertex.api.config.Secrets;
+import com.vertex.api.config.TradingOverrides;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.MediaType;
@@ -29,6 +31,10 @@ import java.util.concurrent.TimeUnit;
 @RequiredArgsConstructor
 public class TelegramAlerter {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private static final MediaType JSON = MediaType.parse("application/json");
 
     private final WsWatchdogProperties watchdogProps;
@@ -46,17 +52,19 @@ public class TelegramAlerter {
             .build();
 
     public boolean isEnabled() {
-        return effectiveBotToken() != null && !effectiveBotToken().isBlank()
-                && effectiveChatId() != null && !effectiveChatId().isBlank();
+        TradingOverrides settings = tradingConfig.current();
+        return hasText(effectiveBotToken(settings)) && hasText(effectiveChatId(settings));
     }
 
     public void alert(String message) {
-        if (!isEnabled()) {
+        // 一次发送只取一份快照
+        TradingOverrides settings = tradingConfig.current();
+        String botToken = effectiveBotToken(settings);
+        String chatId = effectiveChatId(settings);
+        if (!hasText(botToken) || !hasText(chatId)) {
             log.warn("[TelegramAlerter] disabled (no bot-token/chat-id). Message: {}", message);
             return;
         }
-        String botToken = effectiveBotToken();
-        String chatId = effectiveChatId();
         String apiUrl = effectiveApiUrl();
 
         JSONObject body = new JSONObject();
@@ -64,28 +72,34 @@ public class TelegramAlerter {
         body.put("text", message);
         body.put("parse_mode", "HTML");
 
-        Request req = new Request.Builder()
-                .url(apiUrl + "/bot" + botToken + "/sendMessage")
-                .post(RequestBody.create(body.toJSONString(), JSON))
-                .build();
-
-        try (Response resp = http.newCall(req).execute()) {
-            if (!resp.isSuccessful()) {
-                log.warn("[TelegramAlerter] send failed HTTP {}: {}", resp.code(),
-                        resp.body() == null ? "" : resp.body().string());
+        try {
+            Request req = new Request.Builder()
+                    .url(apiUrl + "/bot" + botToken + "/sendMessage")
+                    .post(RequestBody.create(body.toJSONString(), JSON))
+                    .build();
+            try (Response resp = http.newCall(req).execute()) {
+                if (!resp.isSuccessful()) {
+                    log.warn("[TelegramAlerter] send failed HTTP {}: {}", resp.code(),
+                            resp.body() == null ? "" : Secrets.redact(resp.body().string(), botToken));
+                }
             }
         } catch (Exception e) {
-            log.warn("[TelegramAlerter] send exception: {}", e.getMessage());
+            log.warn("[TelegramAlerter] send exception: {}", Secrets.redact(e.getMessage(), botToken));
         }
     }
 
-    private String effectiveBotToken() {
-        return watchdogProps.getTelegramBotToken() != null && !watchdogProps.getTelegramBotToken().isBlank()
-                ? watchdogProps.getTelegramBotToken() : strategyBotToken;
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
-    private String effectiveChatId() {
-        return watchdogProps.getTelegramChatId() != null && !watchdogProps.getTelegramChatId().isBlank()
-                ? watchdogProps.getTelegramChatId() : strategyChatId;
+
+    /** watchdog 单独配置优先，其次交易设置表，最后 strategy 的 yaml */
+    private String effectiveBotToken(TradingOverrides settings) {
+        return hasText(watchdogProps.getTelegramBotToken())
+                ? watchdogProps.getTelegramBotToken() : settings.botToken(strategyBotToken);
+    }
+    private String effectiveChatId(TradingOverrides settings) {
+        return hasText(watchdogProps.getTelegramChatId())
+                ? watchdogProps.getTelegramChatId() : settings.chatId(strategyChatId);
     }
     private String effectiveApiUrl() {
         return watchdogProps.getTelegramApiUrl() != null && !watchdogProps.getTelegramApiUrl().isBlank()

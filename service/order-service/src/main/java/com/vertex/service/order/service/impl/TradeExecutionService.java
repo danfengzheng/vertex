@@ -64,6 +64,10 @@ import java.util.concurrent.locks.ReentrantLock;
 @RequiredArgsConstructor
 public class TradeExecutionService {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private final OrderMapper orderMapper;
     private final StrategyRefMapper strategyRefMapper;
     private final ExchangeAccountServiceImpl accountService;
@@ -2390,24 +2394,27 @@ public class TradeExecutionService {
             return true;
         }
 
+        // 同一次判断用同一份快照
+        com.vertex.api.config.TradingOverrides settings = tradingConfig.current();
+        BigDecimal maxSlippagePct = settings.maxSlippagePct(config.getMaxSlippagePct());
         BigDecimal signalPrice = order.getPrice();
         if (signalPrice != null && signalPrice.compareTo(BigDecimal.ZERO) > 0) {
             BigDecimal deviation = currentPrice.subtract(signalPrice).abs()
                     .divide(signalPrice, 6, RoundingMode.HALF_UP)
                     .multiply(BigDecimal.valueOf(100));
 
-            if (deviation.compareTo(config.getMaxSlippagePct()) > 0) {
+            if (deviation.compareTo(maxSlippagePct) > 0) {
                 log.warn("[Slippage] Price deviation {}% exceeds max {}%, rejecting order",
-                        deviation, config.getMaxSlippagePct());
+                        deviation, maxSlippagePct);
                 order.setStatus(OrderStatus.REJECTED);
                 order.setErrorMsg(String.format("价格偏差 %s%% 超过阈值 %s%% (信号价: %s, 当前价: %s)",
                         deviation.setScale(2, RoundingMode.HALF_UP),
-                        config.getMaxSlippagePct(), signalPrice, currentPrice));
+                        maxSlippagePct, signalPrice, currentPrice));
                 return false;
             }
         }
 
-        BigDecimal limitPricePct = config.getLimitPricePct()
+        BigDecimal limitPricePct = settings.limitPricePct(config.getLimitPricePct())
                 .divide(BigDecimal.valueOf(100), 6, RoundingMode.HALF_UP);
         BigDecimal limitPrice;
         if (order.getSide() == OrderSide.BUY) {

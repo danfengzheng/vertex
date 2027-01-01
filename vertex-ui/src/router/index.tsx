@@ -6,6 +6,7 @@ import { Login } from '../pages/login/Login';
 import { UserManagement } from '../pages/user/UserManagement';
 import { MenuManagement } from '../pages/menu/MenuManagement';
 import { RoleManagement } from '../pages/role/RoleManagement';
+import { TradingConfig } from '../pages/system/TradingConfig';
 import { DataSourceManagement } from '../pages/quote/DataSourceManagement';
 import { KLineQuery } from '../pages/quote/KLineQuery';
 import { VolumeSurgeConfigPage } from '../pages/quote/VolumeSurgeConfig';
@@ -58,6 +59,9 @@ export const AppRouter = () => {
         } />
         <Route path="role" element={
           <PermissionGuard path="/role"><RoleManagement /></PermissionGuard>
+        } />
+        <Route path="trading-config" element={
+          <PermissionGuard path="/trading-config"><TradingConfig /></PermissionGuard>
         } />
 
         {/* 行情 */}

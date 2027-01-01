@@ -22,8 +22,12 @@ dependencies {
     // 密码加密
     implementation libs.bcrypt
 
+    // 发送测试消息
+    implementation libs.okhttp
+
     // 测试
     testImplementation libs.spring.boot.starter.test
+    testImplementation 'com.h2database:h2:2.2.224'
 }
 
 // 生成初始化管理员 SQL 脚本（密码 1qaz@WSX，BCrypt 加密）

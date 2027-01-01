@@ -29,6 +29,88 @@
     "total": "Total {{total}}"
   },
   "text": {
+    "tradingConfig": {
+      "title": "Trading Settings",
+      "hint": "Changes take effect within seconds, no restart needed.",
+      "tableMissing": "sql/V58_trading_config.sql has not been run. Everything follows the config file and nothing can be saved.",
+      "groupLive": "Live trading switches",
+      "groupRisk": "Stops and orders",
+      "groupTelegram": "Telegram",
+      "sourceDefault": "Default",
+      "sourceModified": "Modified",
+      "current": "Current",
+      "newValue": "New value",
+      "defaultValue": "Default",
+      "range": "Range",
+      "reset": "Reset to default",
+      "on": "On",
+      "off": "Off",
+      "unknown": "Unknown",
+      "fromYaml": "From config file",
+      "secretSet": "Set, last 4: {{tail}}",
+      "broken": "The saved value is unusable. Enter it again or reset to default.",
+      "keepBlank": "Leave blank to keep",
+      "save": "Save",
+      "discard": "Discard",
+      "refresh": "Refresh",
+      "saved": "Saved",
+      "pending": "{{count}} unsaved",
+      "test": "Send test message",
+      "testHint": "Sends one message using the saved settings",
+      "history": "Recent changes",
+      "historyKey": "Setting",
+      "historyOld": "From",
+      "historyNew": "To",
+      "historyBy": "By",
+      "historyTime": "Time",
+      "historyDefault": "Default",
+      "confirmTitle": "Please confirm",
+      "confirmOk": "Save",
+      "confirmCancel": "Cancel",
+      "warnTpMaker": "Enabling live take-profit orders: real limit orders will be placed on Binance for eligible live positions.",
+      "warnTarget": "Enabling slow-leg live trading: TARGET strategies in live mode will place real orders to reach the latest target position.",
+      "warnRealtimeOff": "Disabling real-time stops: only polling remains (every 10s by default), so stops may trigger late and fill worse on price spikes.",
+      "warnTargetOff": "Disabling slow-leg live trading: existing slow-leg positions are NOT closed and will no longer be rebalanced. Open slow-leg live positions: {{count}}.",
+      "countUnknown": "cannot be confirmed",
+      "items": {
+        "tpMaker": {
+          "name": "Resting take-profit (live)",
+          "desc": "Take profit with limit orders on live futures. When off, resting orders are canceled and market take-profit resumes."
+        },
+        "target": {
+          "name": "Slow-leg live trading",
+          "desc": "Allow TARGET strategies to trade live futures."
+        },
+        "realtime": {
+          "name": "Real-time stop / take-profit",
+          "desc": "Check stops on every price push; when off only polling is used."
+        },
+        "pullback": {
+          "name": "Max pullback for real-time TP (%)",
+          "desc": "Do not close if price has fallen back more than this after touching the target."
+        },
+        "maxSlippage": {
+          "name": "Max slippage (%)",
+          "desc": "Reject an entry when market price deviates more than this (slippage protection must be enabled in the config file)."
+        },
+        "limitPrice": {
+          "name": "Limit price tolerance (%)",
+          "desc": "Offset of the entry limit price from market; not above max slippage."
+        },
+        "minEval": {
+          "name": "Min strategy evaluation interval (ms)",
+          "desc": "Shortest time between two evaluations of one strategy."
+        },
+        "botToken": {
+          "name": "Bot token",
+          "desc": "Stored encrypted; used from the next notification. Whether notifications are enabled is still set in the config file."
+        },
+        "chatId": {
+          "name": "Chat ID",
+          "desc": "Default chat; a user's own chat ID still takes priority."
+        }
+      }
+    },
     "auth": {
       "login": "Login",
       "loginTitle": "Login",
@@ -37,6 +119,7 @@
       "passwordRequired": "Please enter password"
     },
     "system": {
+      "tradingConfig": "Trading Settings",
       "title": "System",
       "user": "Users",
       "menu": "Menus",

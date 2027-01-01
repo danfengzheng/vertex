@@ -1,5 +1,6 @@
 package com.vertex.service.order.task;
 
+import com.vertex.api.config.TradingOverrides;
 import com.vertex.model.entity.quote.KLineInterval;
 import com.vertex.model.entity.trading.Position;
 import com.vertex.model.entity.trading.PositionSide;
@@ -38,6 +39,10 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "vertex.trading", name = "enabled", havingValue = "true")
 public class RealtimeStopLossMonitor {
+
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
 
     private final PositionManagementService positionManagementService;
     private final StopLossChecker stopLossChecker;
@@ -81,10 +86,22 @@ public class RealtimeStopLossMonitor {
     /** 仅止损专用线程访问；与止损分开记录，移动止损不影响止盈的极值判断 */
     private final Map<Long, Armed<Target>> armedTargets = new HashMap<>();
 
+    /** 仅止损专用线程访问：上次处理时开关的变化计数 */
+    private long seenEpoch;
+
+    private boolean enabled(TradingOverrides settings) {
+        return settings.realtimeStop(tradingProperties.isRealtimeStopEnabled());
+    }
+
     /** 在行情 IO 线程上执行：只做内存合并，且不向行情链路抛异常 */
     @EventListener
     public void onPriceTick(PriceTickEvent event) {
-        if (!tradingProperties.isRealtimeStopEnabled()) return;
+        if (!enabled(tradingConfig.current())) {
+            // 关闭期间的行情和 K 线高低点一律丢弃
+            if (!bars.isEmpty()) bars.clear();
+            if (!pending.isEmpty()) pending.clear();
+            return;
+        }
         try {
             accept(event, System.nanoTime());
         } catch (Exception e) {
@@ -121,7 +138,17 @@ public class RealtimeStopLossMonitor {
 
     /** 检查积压的行情，由 {@link StopLossTakeProfitTask} 在止损专用线程上定时调用 */
     public void processPending() {
-        if (pending.isEmpty()) return;
+        TradingOverrides settings = tradingConfig.current();
+        boolean enabled = enabled(settings);
+        if (!enabled || settings.realtimeStopEpoch() != seenEpoch) {
+            // 开关关闭或刚切换过：清掉积压行情和已武装状态，不用旧高低价触发
+            seenEpoch = settings.realtimeStopEpoch();
+            bars.clear();
+            pending.clear();
+            armedStops.clear();
+            armedTargets.clear();
+        }
+        if (!enabled || pending.isEmpty()) return;
         // 先查库再取行情：查库失败时行情仍保留，下一轮继续检查
         process(positionManagementService.findAllOpenPositions(), System.nanoTime());
     }

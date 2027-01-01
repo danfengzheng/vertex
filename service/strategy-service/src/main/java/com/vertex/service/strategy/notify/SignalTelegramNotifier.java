@@ -1,5 +1,7 @@
 package com.vertex.service.strategy.notify;
 
+import com.vertex.api.config.Secrets;
+import com.vertex.api.config.TradingOverrides;
 import com.vertex.api.notify.INotifyConfigService;
 import com.vertex.model.entity.strategy.Signal;
 import com.vertex.model.vo.system.NotifyConfigVO;
@@ -30,6 +32,10 @@ import java.time.format.DateTimeFormatter;
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "vertex.strategy.telegram", name = "enabled", havingValue = "true")
 public class SignalTelegramNotifier implements SignalNotifier {
+
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
 
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
     private static final DateTimeFormatter TIME_FMT =
@@ -90,10 +96,12 @@ public class SignalTelegramNotifier implements SignalNotifier {
                 escapeHtml("")
         );
 
-        String chatId = resolveUserChatId(signal.getCreateBy());
+        // 一次发送的 token 和 chat id 取自同一份快照
+        TradingOverrides settings = tradingConfig.current();
+        String chatId = resolveUserChatId(signal.getCreateBy(), settings);
         log.info("[Signal Telegram] Sending signal notification: type={}, symbol={}, chatId={}",
                 signal.getSignalType(), signal.getSymbol(), chatId);
-        sendMessage(message, chatId);
+        sendMessage(message, chatId, settings);
     }
 
     /**
@@ -101,7 +109,7 @@ public class SignalTelegramNotifier implements SignalNotifier {
      * 1. 如果信号有归属用户且该用户配置了 Telegram 通知 → 使用用户自定义 chat_id
      * 2. 否则回退到全局 application.yaml 中配置的 chat_id
      */
-    private String resolveUserChatId(Long createBy) {
+    private String resolveUserChatId(Long createBy, TradingOverrides settings) {
         if (createBy != null && notifyConfigService != null) {
             NotifyConfigVO userConfig = notifyConfigService.getByUserId(createBy, "TELEGRAM");
             if (userConfig != null && userConfig.getEnabled() != null && userConfig.getEnabled() == 1
@@ -109,7 +117,7 @@ public class SignalTelegramNotifier implements SignalNotifier {
                 return userConfig.getChatId();
             }
         }
-        return properties.getTelegram().getChatId();
+        return settings.chatId(properties.getTelegram().getChatId());
     }
 
     /**
@@ -123,38 +131,40 @@ public class SignalTelegramNotifier implements SignalNotifier {
      * @param htmlText 已转义的 HTML 文本（调用方负责 escapeHtml）
      */
     public void sendCustomMessage(Long createBy, String htmlText) {
-        String chatId = resolveUserChatId(createBy);
-        sendMessage(htmlText, chatId);
+        TradingOverrides settings = tradingConfig.current();
+        sendMessage(htmlText, resolveUserChatId(createBy, settings), settings);
     }
 
-    private void sendMessage(String text, String chatId) {
+    private void sendMessage(String text, String chatId, TradingOverrides settings) {
         StrategyProperties.Telegram config = properties.getTelegram();
-        if (!StringUtils.hasText(config.getBotToken()) || !StringUtils.hasText(chatId)) {
+        String botToken = settings.botToken(config.getBotToken());
+        if (!StringUtils.hasText(botToken) || !StringUtils.hasText(chatId)) {
             log.warn("[Signal Telegram] Bot token or chat ID not configured, skipping notification");
             return;
         }
 
-        String url = String.format("%s/bot%s/sendMessage", config.getApiUrl(), config.getBotToken());
         String jsonBody = String.format(
                 "{\"chat_id\":\"%s\",\"text\":\"%s\",\"parse_mode\":\"HTML\"}",
                 chatId,
                 escapeJson(text)
         );
 
-        Request request = new Request.Builder()
-                .url(url)
-                .post(RequestBody.create(jsonBody, JSON_MEDIA))
-                .build();
-
-        try (Response response = httpClient.newCall(request).execute()) {
-            if (!response.isSuccessful()) {
-                String body = response.body() != null ? response.body().string() : "";
-                log.warn("[Signal Telegram] sendMessage failed, status={}, body={}", response.code(), body);
-            } else {
-                log.info("[Signal Telegram] Message sent successfully to chatId={}", chatId);
+        try {
+            Request request = new Request.Builder()
+                    .url(config.getApiUrl() + "/bot" + botToken + "/sendMessage")
+                    .post(RequestBody.create(jsonBody, JSON_MEDIA))
+                    .build();
+            try (Response response = httpClient.newCall(request).execute()) {
+                if (!response.isSuccessful()) {
+                    String body = response.body() != null ? response.body().string() : "";
+                    log.warn("[Signal Telegram] sendMessage failed, status={}, body={}", response.code(),
+                            Secrets.redact(body, botToken));
+                } else {
+                    log.info("[Signal Telegram] Message sent successfully to chatId={}", chatId);
+                }
             }
         } catch (Exception e) {
-            log.warn("[Signal Telegram] Failed to send message: {}", e.getMessage());
+            log.warn("[Signal Telegram] Failed to send message: {}", Secrets.redact(e.getMessage(), botToken));
         }
     }
 

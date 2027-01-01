@@ -33,6 +33,10 @@ import java.util.concurrent.TimeUnit;
 @ConditionalOnProperty(prefix = "vertex.trading", name = "enabled", havingValue = "true")
 public class StopLossTakeProfitTask {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private final PositionManagementService positionManagementService;
     private final PaperTradingService paperTradingService;
     private final StopLossChecker stopLossChecker;
@@ -59,13 +63,12 @@ public class StopLossTakeProfitTask {
         long pollMs = tradingProperties.getSlTpCheckInterval();
         executor.scheduleWithFixedDelay(guarded("poll", this::checkStopLossTakeProfit),
                 0, pollMs, TimeUnit.MILLISECONDS);
-        if (tradingProperties.isRealtimeStopEnabled()) {
-            long tickMs = tradingProperties.getRealtimeStopInterval();
-            executor.scheduleWithFixedDelay(guarded("realtime", realtimeStopLossMonitor::processPending),
-                    0, tickMs, TimeUnit.MILLISECONDS);
-        }
+        // 实时检查始终调度，开关由监控器每次执行时判断，可以热切换
+        long tickMs = tradingProperties.getRealtimeStopInterval();
+        executor.scheduleWithFixedDelay(guarded("realtime", realtimeStopLossMonitor::processPending),
+                0, tickMs, TimeUnit.MILLISECONDS);
         log.info("[SL/TP Task] started: pollMs={} realtimeEnabled={} realtimeMs={}", pollMs,
-                tradingProperties.isRealtimeStopEnabled(), tradingProperties.getRealtimeStopInterval());
+                tradingConfig.current().realtimeStop(tradingProperties.isRealtimeStopEnabled()), tickMs);
     }
 
     @PreDestroy

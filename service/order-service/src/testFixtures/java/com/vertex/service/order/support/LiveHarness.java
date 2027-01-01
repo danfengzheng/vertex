@@ -71,6 +71,8 @@ public final class LiveHarness implements AutoCloseable {
     public volatile boolean spotMissing;
     /** 本地 K 线历史（新的在前），用于算 ATR；null 表示只有最新一根，ATR 算不出来 */
     public volatile List<KLine> klineHistory;
+    /** 交易设置表的覆盖值；默认没有，全部用启动参数。重启后保持 */
+    public volatile com.vertex.api.config.TradingOverrides overrides = com.vertex.api.config.TradingOverrides.NONE;
     private boolean slippage;
     private boolean tpMaker;
     public final DataSource dataSource;
@@ -158,6 +160,7 @@ public final class LiveHarness implements AutoCloseable {
 
     private void register(GenericApplicationContext c) {
         c.registerBean(DataSource.class, () -> dataSource);
+        c.registerBean(com.vertex.api.config.ITradingConfig.class, () -> () -> overrides);
         c.registerBean(CrashOnWrite.class, () -> crash);
         c.registerBean("fakeHttpClient", OkHttpClient.class,
                 () -> new OkHttpClient.Builder().addInterceptor(fake).build(), d -> d.setPrimary(true));

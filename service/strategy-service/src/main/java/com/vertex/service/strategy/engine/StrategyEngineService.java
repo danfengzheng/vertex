@@ -46,6 +46,10 @@ import java.util.function.LongSupplier;
 @RequiredArgsConstructor
 public class StrategyEngineService {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     @Autowired(required = false)
     private QuoteBackfillService backfillService;
 
@@ -681,7 +685,8 @@ public class StrategyEngineService {
      * </p>
      */
     private boolean isThrottled(Long strategyId) {
-        long minInterval = properties.getEngine().getMinEvalIntervalMs();
+        long minInterval = tradingConfig.current()
+                .minEvalIntervalMs(properties.getEngine().getMinEvalIntervalMs());
         if (minInterval <= 0) {
             return false;
         }

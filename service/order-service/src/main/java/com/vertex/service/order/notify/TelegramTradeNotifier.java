@@ -5,6 +5,7 @@ import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.trading.Order;
 import com.vertex.model.entity.trading.OrderStatus;
 import com.vertex.model.vo.system.NotifyConfigVO;
+import com.vertex.api.config.Secrets;
 import com.vertex.service.order.config.TradingProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -27,6 +28,10 @@ import java.math.BigDecimal;
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "vertex.trading.telegram", name = "enabled", havingValue = "true")
 public class TelegramTradeNotifier implements TradeNotifier {
+
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
 
     private final OkHttpClient httpClient;
     private final TradingProperties properties;
@@ -161,7 +166,7 @@ public class TelegramTradeNotifier implements TradeNotifier {
     /**
      * 解析通知目标 chat_id：优先使用订单所有者配置，回退到全局配置
      */
-    private String resolveUserChatId(Long createBy) {
+    private String resolveUserChatId(Long createBy, com.vertex.api.config.TradingOverrides settings) {
         if (createBy != null && notifyConfigService != null) {
             NotifyConfigVO userConfig = notifyConfigService.getByUserId(createBy, "TELEGRAM");
             if (userConfig != null && userConfig.getEnabled() != null && userConfig.getEnabled() == 1
@@ -169,19 +174,19 @@ public class TelegramTradeNotifier implements TradeNotifier {
                 return userConfig.getChatId();
             }
         }
-        return properties.getTelegram().getChatId();
+        return settings.chatId(properties.getTelegram().getChatId());
     }
 
     private void sendMessage(String text, Long createBy) {
         TradingProperties.Telegram config = properties.getTelegram();
-        String chatId = resolveUserChatId(createBy);
-        if (!StringUtils.hasText(config.getBotToken()) || !StringUtils.hasText(chatId)) {
+        // 一次发送的 token 和 chat id 取自同一份快照
+        com.vertex.api.config.TradingOverrides settings = tradingConfig.current();
+        String chatId = resolveUserChatId(createBy, settings);
+        String botToken = settings.botToken(config.getBotToken());
+        if (!StringUtils.hasText(botToken) || !StringUtils.hasText(chatId)) {
             log.warn("[Trade Telegram] Bot token or chat ID not configured, skipping notification");
             return;
         }
-
-        String url = String.format("%s/bot%s/sendMessage",
-                config.getApiUrl(), config.getBotToken());
 
         String jsonBody = String.format(
                 "{\"chat_id\":\"%s\",\"text\":\"%s\",\"parse_mode\":\"HTML\"}",
@@ -189,20 +194,22 @@ public class TelegramTradeNotifier implements TradeNotifier {
                 escapeJson(text)
         );
 
-        Request request = new Request.Builder()
-                .url(url)
-                .post(RequestBody.create(jsonBody, JSON_MEDIA))
-                .build();
-
-        try (Response response = httpClient.newCall(request).execute()) {
-            if (!response.isSuccessful()) {
-                String body = response.body() != null ? response.body().string() : "";
-                log.warn("[Trade Telegram] sendMessage failed, status={}, body={}", response.code(), body);
-            } else {
-                log.debug("[Trade Telegram] Message sent successfully");
+        try {
+            Request request = new Request.Builder()
+                    .url(config.getApiUrl() + "/bot" + botToken + "/sendMessage")
+                    .post(RequestBody.create(jsonBody, JSON_MEDIA))
+                    .build();
+            try (Response response = httpClient.newCall(request).execute()) {
+                if (!response.isSuccessful()) {
+                    String body = response.body() != null ? response.body().string() : "";
+                    log.warn("[Trade Telegram] sendMessage failed, status={}, body={}", response.code(),
+                            Secrets.redact(body, botToken));
+                } else {
+                    log.debug("[Trade Telegram] Message sent successfully");
+                }
             }
         } catch (Exception e) {
-            log.warn("[Trade Telegram] Failed to send message: {}", e.getMessage());
+            log.warn("[Trade Telegram] Failed to send message: {}", Secrets.redact(e.getMessage(), botToken));
         }
     }
 

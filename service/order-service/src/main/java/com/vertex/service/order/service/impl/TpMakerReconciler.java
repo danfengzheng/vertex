@@ -4,6 +4,7 @@ import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
+import com.vertex.api.config.TradingOverrides;
 import com.vertex.model.entity.strategy.Strategy;
 import com.vertex.model.entity.strategy.StrategyTp;
 import com.vertex.model.entity.strategy.StrategyType;
@@ -37,6 +38,10 @@ import static com.vertex.model.entity.trading.TpOrder.State;
 @RequiredArgsConstructor
 public class TpMakerReconciler {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     /** 对账线程单个请求的上限 */
     private static final long REQUEST_MS = 2000;
     private static final long RISK_CHECK_MS = 30_000;
@@ -66,13 +71,15 @@ public class TpMakerReconciler {
 
     public synchronized void runOnce() {
         if (!tp.ensureLoaded() || tp.tableUnavailable()) return;
-        boolean gate = properties.isTpMakerLiveEnabled();
+        // 整轮用同一份快照
+        TradingOverrides settings = tradingConfig.current();
+        boolean gate = settings.tpMakerLive(properties.isTpMakerLiveEnabled());
         // 闸门关着且没有活动行时，不发任何新的交易所请求
         boolean mayRequest = gate || !tp.slots.isEmpty();
         for (TpMakerService.Slot slot : new ArrayList<>(tp.slots.values())) {
             guarded("sync " + slot.row.getClientOrderId(), () -> {
                 try {
-                    sync(slot);
+                    sync(slot, settings);
                     slot.failures = 0;
                 } catch (RuntimeException e) {
                     if (++slot.failures >= 3) {
@@ -113,7 +120,7 @@ public class TpMakerReconciler {
 
     // ─── 活动行 ───────────────────────────────────────────
 
-    private void sync(TpMakerService.Slot slot) {
+    private void sync(TpMakerService.Slot slot, TradingOverrides settings) {
         Long positionId = slot.row.getPositionId();
         ReentrantLock lock = tp.tpLock(positionId);
         if (!lock.tryLock()) return;
@@ -143,7 +150,7 @@ public class TpMakerReconciler {
                 slot.tick = client.tickSize(row.getSymbol(), MarketType.USDM);
             }
             if (tp.apply(slot, remote, guard) != TpMakerService.Outcome.WORKING) return;
-            String reason = slot.row.getState() == State.CANCELING ? "撤单中" : cancelReason(slot);
+            String reason = slot.row.getState() == State.CANCELING ? "撤单中" : cancelReason(slot, settings);
             if (reason != null) {
                 log.info("[TpMaker] Canceling {}: {}", row.getClientOrderId(), reason);
                 tp.cancel(slot, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2 * REQUEST_MS),
@@ -154,8 +161,8 @@ public class TpMakerReconciler {
         }
     }
 
-    private String cancelReason(TpMakerService.Slot slot) {
-        if (!properties.isTpMakerLiveEnabled()) return "全局开关关闭";
+    private String cancelReason(TpMakerService.Slot slot, TradingOverrides settings) {
+        if (settings.tpMakerLiveKnownOff(properties.isTpMakerLiveEnabled())) return "全局开关关闭";
         TpOrder row = slot.row;
         Position position = positionManagementService.getById(row.getPositionId());
         if (position == null || position.getStatus() != PositionStatus.OPEN) return "持仓已平";

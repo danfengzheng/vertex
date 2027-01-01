@@ -42,6 +42,10 @@ import static com.vertex.model.entity.trading.TpOrder.State;
 @RequiredArgsConstructor
 public class TpMakerService {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     public static final String ID_PREFIX = "vxp";
     /** 全部成交的挂单让市价平仓单没下成时，订单上记的原因 */
     static final String FILLED_BY_TP = "止盈挂单已成交";
@@ -119,7 +123,7 @@ public class TpMakerService {
 
     /** 请对账线程尽快跑一轮（开仓入账后、现货价已到止盈价时） */
     public void nudge() {
-        if (properties.isTpMakerLiveEnabled()) nudge.run();
+        if (tradingConfig.current().tpMakerLive(properties.isTpMakerLiveEnabled())) nudge.run();
     }
 
     // ─── 装载 ─────────────────────────────────────────────
@@ -195,7 +199,9 @@ public class TpMakerService {
      */
     public boolean covers(Position position) {
         Slot slot = slots.get(position.getId());
-        if (slot == null || !properties.isTpMakerLiveEnabled()) return false;
+        if (slot == null || tradingConfig.current().tpMakerLiveKnownOff(properties.isTpMakerLiveEnabled())) {
+            return false;
+        }
         TpOrder row = slot.row;
         if (row.getState() != State.RESTING || !slot.verified || slot.step == null
                 || now() - slot.verifiedAt > COVER_FRESH_MS) {

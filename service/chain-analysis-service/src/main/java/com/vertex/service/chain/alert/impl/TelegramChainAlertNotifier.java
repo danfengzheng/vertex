@@ -1,5 +1,6 @@
 package com.vertex.service.chain.alert.impl;
 
+import com.vertex.api.config.Secrets;
 import com.vertex.service.chain.config.ConditionalOnChainEnabled;
 import com.vertex.model.entity.chain.AlertRule;
 import com.vertex.model.entity.chain.ChainToken;
@@ -29,6 +30,10 @@ import java.math.RoundingMode;
 @ConditionalOnProperty(prefix = "vertex.chain.telegram", name = "enabled", havingValue = "true")
 public class TelegramChainAlertNotifier implements AlertNotifier {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
 
     private final ChainAnalysisProperties properties;
@@ -43,9 +48,12 @@ public class TelegramChainAlertNotifier implements AlertNotifier {
     @Override
     public boolean isEnabled() {
         ChainAnalysisProperties.Telegram cfg = properties.getTelegram();
+        com.vertex.api.config.TradingOverrides settings = tradingConfig.current();
+        String botToken = settings.botToken(cfg.getBotToken());
+        String chatId = settings.chatId(cfg.getChatId());
         return cfg.isEnabled()
-                && cfg.getBotToken() != null && !cfg.getBotToken().isBlank()
-                && cfg.getChatId() != null && !cfg.getChatId().isBlank();
+                && botToken != null && !botToken.isBlank()
+                && chatId != null && !chatId.isBlank();
     }
 
     @Override
@@ -119,26 +127,29 @@ public class TelegramChainAlertNotifier implements AlertNotifier {
 
     private void sendTelegramMessage(String text) {
         ChainAnalysisProperties.Telegram cfg = properties.getTelegram();
-        String url = cfg.getApiUrl() + "/bot" + cfg.getBotToken() + "/sendMessage";
+        com.vertex.api.config.TradingOverrides settings = tradingConfig.current();
+        String botToken = settings.botToken(cfg.getBotToken());
 
         String jsonBody = String.format(
                 "{\"chat_id\":\"%s\",\"text\":\"%s\",\"parse_mode\":\"Markdown\"}",
-                cfg.getChatId(), escapeJson(text));
+                settings.chatId(cfg.getChatId()), escapeJson(text));
 
-        Request request = new Request.Builder()
-                .url(url)
-                .post(RequestBody.create(jsonBody, JSON_MEDIA))
-                .build();
-
-        try (Response response = httpClient.newCall(request).execute()) {
-            if (!response.isSuccessful()) {
-                String body = response.body() != null ? response.body().string() : "";
-                log.warn("[TelegramChain] sendMessage failed, code={}, body={}", response.code(), body);
-            } else {
-                log.debug("[TelegramChain] Alert sent successfully");
+        try {
+            Request request = new Request.Builder()
+                    .url(cfg.getApiUrl() + "/bot" + botToken + "/sendMessage")
+                    .post(RequestBody.create(jsonBody, JSON_MEDIA))
+                    .build();
+            try (Response response = httpClient.newCall(request).execute()) {
+                if (!response.isSuccessful()) {
+                    String body = response.body() != null ? response.body().string() : "";
+                    log.warn("[TelegramChain] sendMessage failed, code={}, body={}", response.code(),
+                            Secrets.redact(body, botToken));
+                } else {
+                    log.debug("[TelegramChain] Alert sent successfully");
+                }
             }
         } catch (Exception e) {
-            log.warn("[TelegramChain] Failed to send alert: {}", e.getMessage());
+            log.warn("[TelegramChain] Failed to send alert: {}", Secrets.redact(e.getMessage(), botToken));
         }
     }
 

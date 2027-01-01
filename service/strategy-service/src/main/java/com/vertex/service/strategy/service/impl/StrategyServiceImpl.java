@@ -59,6 +59,10 @@ import java.util.*;
 @RequiredArgsConstructor
 public class StrategyServiceImpl implements IStrategyService {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private final StrategyMapper strategyMapper;
     private final List<QuoteDataSource> dataSources;
     private final StrategyDataWarmupService dataWarmupService;
@@ -907,7 +911,7 @@ public class StrategyServiceImpl implements IStrategyService {
         if (s.getExecutionMode() != ExecutionMode.PAPER && !live) {
             throw targetParam("TARGET 策略的执行模式必须是 PAPER 或 LIVE");
         }
-        if (live && !targetLiveProperties.isTargetLiveEnabled()) {
+        if (live && !tradingConfig.current().targetLive(targetLiveProperties.isTargetLiveEnabled())) {
             // 开关关闭：LIVE 的 TARGET 仍然全部拒绝（与执行处的独立检查一致）
             throw targetParam("TARGET 策略只支持模拟盘（PAPER），不支持实盘（LIVE）");
         }

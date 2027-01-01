@@ -1,5 +1,6 @@
 package com.vertex.service.quote.notify;
 
+import com.vertex.api.config.Secrets;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -34,6 +35,10 @@ import java.time.format.DateTimeFormatter;
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "vertex.strategy.telegram", name = "enabled", havingValue = "true")
 public class WebSocketAlertNotifier {
+
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
 
     private static final MediaType JSON_MEDIA = MediaType.parse("application/json; charset=utf-8");
     private static final DateTimeFormatter TIME_FMT =
@@ -104,33 +109,36 @@ public class WebSocketAlertNotifier {
     }
 
     private void sendMessage(String text) {
+        com.vertex.api.config.TradingOverrides settings = tradingConfig.current();
+        String botToken = settings.botToken(this.botToken);
+        String chatId = settings.chatId(this.chatId);
         if (!StringUtils.hasText(botToken) || !StringUtils.hasText(chatId)) {
             log.warn("[WebSocketAlertNotifier] Bot token or chat ID not configured, skipping alert");
             return;
         }
 
-        String url = String.format("%s/bot%s/sendMessage", apiUrl, botToken);
         String jsonBody = String.format(
                 "{\"chat_id\":\"%s\",\"text\":\"%s\",\"parse_mode\":\"HTML\"}",
                 chatId,
                 escapeJson(text)
         );
 
-        Request request = new Request.Builder()
-                .url(url)
-                .post(RequestBody.create(jsonBody, JSON_MEDIA))
-                .build();
-
-        try (Response response = quoteOkHttpClient.newCall(request).execute()) {
-            if (!response.isSuccessful()) {
-                String body = response.body() != null ? response.body().string() : "";
-                log.warn("[WebSocketAlertNotifier] sendMessage failed, status={}, body={}",
-                        response.code(), body);
-            } else {
-                log.info("[WebSocketAlertNotifier] Alert sent to chatId={}", chatId);
+        try {
+            Request request = new Request.Builder()
+                    .url(apiUrl + "/bot" + botToken + "/sendMessage")
+                    .post(RequestBody.create(jsonBody, JSON_MEDIA))
+                    .build();
+            try (Response response = quoteOkHttpClient.newCall(request).execute()) {
+                if (!response.isSuccessful()) {
+                    String body = response.body() != null ? response.body().string() : "";
+                    log.warn("[WebSocketAlertNotifier] sendMessage failed, status={}, body={}",
+                            response.code(), Secrets.redact(body, botToken));
+                } else {
+                    log.info("[WebSocketAlertNotifier] Alert sent to chatId={}", chatId);
+                }
             }
         } catch (Exception e) {
-            log.warn("[WebSocketAlertNotifier] Failed to send alert: {}", e.getMessage());
+            log.warn("[WebSocketAlertNotifier] Failed to send alert: {}", Secrets.redact(e.getMessage(), botToken));
         }
     }
 

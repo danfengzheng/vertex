@@ -43,6 +43,10 @@ import java.util.function.Function;
 @RequiredArgsConstructor
 public class TargetPositionService {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     private final StrategyRefMapper strategyRefMapper;
     private final PositionManagementService positionManagementService;
     private final TargetRebalanceTransaction transaction;
@@ -129,10 +133,11 @@ public class TargetPositionService {
     /** 实盘调仓：独立检查开关（不依赖创建/启用时的校验） */
     private void processLive(Long strategyId, Strategy fresh, List<TargetBarLevel> levels,
                              Function<Long, ReentrantLock> positionLocks) {
-        if (!tradingProperties.isTargetLiveEnabled()) {
+        if (!tradingConfig.current().targetLive(tradingProperties.isTargetLiveEnabled())) {
             alert(strategyId, "LIVE_BLOCKED", "策略 [" + fresh.getName() + "] 是 TARGET 策略，实盘开关未打开，已拒绝调仓");
             return;
         }
+        activeAlerts.remove(strategyId + ":LIVE_BLOCKED"); // 开关再次关闭时能再记一次
         if (!Integer.valueOf(1).equals(fresh.getEnabled()) || !Integer.valueOf(1).equals(fresh.getAutoTrade())) {
             return;
         }

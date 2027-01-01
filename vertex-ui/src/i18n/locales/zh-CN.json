@@ -29,6 +29,88 @@
     "total": "共 {{total}} 条"
   },
   "text": {
+    "tradingConfig": {
+      "title": "交易设置",
+      "hint": "保存后几秒内生效，不用重启。",
+      "tableMissing": "还没有执行 sql/V58_trading_config.sql，当前全部按配置文件运行，不能保存。",
+      "groupLive": "实盘开关",
+      "groupRisk": "止损与下单",
+      "groupTelegram": "Telegram",
+      "sourceDefault": "默认",
+      "sourceModified": "已修改",
+      "current": "当前值",
+      "newValue": "新值",
+      "defaultValue": "默认值",
+      "range": "可调范围",
+      "reset": "恢复默认",
+      "on": "开",
+      "off": "关",
+      "unknown": "未知",
+      "fromYaml": "使用配置文件",
+      "secretSet": "已设置，末 4 位 {{tail}}",
+      "broken": "保存的值无法使用，请重新填写或恢复默认",
+      "keepBlank": "留空表示不改",
+      "save": "保存",
+      "discard": "放弃修改",
+      "refresh": "刷新",
+      "saved": "已保存",
+      "pending": "{{count}} 项未保存",
+      "test": "发送测试消息",
+      "testHint": "用已保存的配置发送一条消息",
+      "history": "最近修改记录",
+      "historyKey": "配置项",
+      "historyOld": "原值",
+      "historyNew": "新值",
+      "historyBy": "修改人",
+      "historyTime": "时间",
+      "historyDefault": "默认",
+      "confirmTitle": "请确认",
+      "confirmOk": "确认保存",
+      "confirmCancel": "取消",
+      "warnTpMaker": "打开止盈挂单实盘：符合条件的实盘持仓会在币安挂出真实的限价止盈单。",
+      "warnTarget": "打开慢腿实盘：实盘模式的慢腿（TARGET）策略会按最新目标仓位用真实资金下单。",
+      "warnRealtimeOff": "关闭实时止损：只剩定时轮询（默认 10 秒一次），插针行情下止损可能晚触发、成交价更差。",
+      "warnTargetOff": "关闭慢腿实盘：已有的慢腿持仓不会自动平掉，之后也不再调仓。当前慢腿实盘持仓数：{{count}}。",
+      "countUnknown": "无法确认",
+      "items": {
+        "tpMaker": {
+          "name": "止盈挂单（实盘）",
+          "desc": "合约实盘用限价挂单止盈；关闭后撤掉已挂的单，恢复市价止盈。"
+        },
+        "target": {
+          "name": "慢腿实盘",
+          "desc": "是否允许慢腿（TARGET）策略走合约实盘。"
+        },
+        "realtime": {
+          "name": "实时止损止盈",
+          "desc": "按行情推送检查止损止盈；关闭后只靠定时轮询。"
+        },
+        "pullback": {
+          "name": "实时止盈最大回吐（%）",
+          "desc": "价格触及止盈价后回落超过此幅度就不平仓。"
+        },
+        "maxSlippage": {
+          "name": "最大滑点（%）",
+          "desc": "市价偏离信号价超过此值则拒绝开仓（需配置文件启用滑点保护）。"
+        },
+        "limitPrice": {
+          "name": "限价容忍度（%）",
+          "desc": "开仓限价相对当前价的偏移，不能大于最大滑点。"
+        },
+        "minEval": {
+          "name": "策略评估最小间隔（毫秒）",
+          "desc": "同一策略两次评估之间的最短时间。"
+        },
+        "botToken": {
+          "name": "Bot Token",
+          "desc": "加密保存；各类通知下次发送时使用。是否启用通知仍由配置文件决定。"
+        },
+        "chatId": {
+          "name": "Chat ID",
+          "desc": "默认接收会话；用户自己设置的 Chat ID 仍然优先。"
+        }
+      }
+    },
     "auth": {
       "login": "登录",
       "loginTitle": "登录",
@@ -37,6 +119,7 @@
       "passwordRequired": "请输入密码"
     },
     "system": {
+      "tradingConfig": "交易设置",
       "title": "系统管理",
       "user": "用户管理",
       "menu": "菜单管理",

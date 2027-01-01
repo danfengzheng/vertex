@@ -30,6 +30,10 @@ import java.util.stream.Collectors;
 @Service
 public class TpOrderStatusService {
 
+    /** 交易设置表的覆盖值；未部署时全部用 yaml */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.vertex.api.config.ITradingConfig tradingConfig = com.vertex.api.config.ITradingConfig.YAML_ONLY;
+
     public static final String RESTING = "RESTING";
     public static final String MARKET = "MARKET";
     public static final String ABNORMAL = "ABNORMAL";
@@ -90,7 +94,9 @@ public class TpOrderStatusService {
             if (createdAt == null || config.getEnabledAtMs() == null || createdAt <= config.getEnabledAtMs()) {
                 return null;
             }
-            if (!properties.isTpMakerLiveEnabled()) return new Status(MARKET, "GATE_OFF");
+            if (!tradingConfig.current().tpMakerLive(properties.isTpMakerLiveEnabled())) {
+                return new Status(MARKET, "GATE_OFF");
+            }
             boolean rejected = rows.size() >= REJECT_LIMIT
                     && rows.stream().limit(REJECT_LIMIT).allMatch(r -> r.getState() == State.REJECTED);
             return rejected ? new Status(ABNORMAL, "REJECTED") : new Status(MARKET, "NOT_RESTING");
@@ -105,7 +111,8 @@ public class TpOrderStatusService {
             return stale ? new Status(ABNORMAL, "QUANTITY_MISMATCH") : new Status(MARKET, "NOT_RESTING");
         }
         // 闸门关掉后残留的挂单会被撤，这期间市价止盈照常
-        return properties.isTpMakerLiveEnabled() ? new Status(RESTING, null) : new Status(MARKET, "GATE_OFF");
+        return tradingConfig.current().tpMakerLiveKnownOff(properties.isTpMakerLiveEnabled())
+                ? new Status(MARKET, "GATE_OFF") : new Status(RESTING, null);
     }
 
     private static boolean quantityMatches(Position position, TpOrder row) {

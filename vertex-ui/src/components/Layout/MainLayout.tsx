@@ -33,6 +33,7 @@ import {
   AppstoreAddOutlined,
   FunctionOutlined,
   DollarOutlined,
+  ControlOutlined,
 } from '@ant-design/icons';
 import { useTranslation } from 'react-i18next';
 import { LanguageSwitcher } from '../LanguageSwitcher';
@@ -54,7 +55,8 @@ export const MainLayout = () => {
   const getOpenKeys = () => {
     if (location.pathname.startsWith('/user') ||
         location.pathname.startsWith('/menu') ||
-        location.pathname.startsWith('/role')) {
+        location.pathname.startsWith('/role') ||
+        location.pathname.startsWith('/trading-config')) {
       return ['system'];
     }
     if (location.pathname.startsWith('/quote')) {
@@ -188,6 +190,11 @@ export const MainLayout = () => {
           key: '/role',
           icon: <SafetyOutlined />,
           label: t('text.system.role'),
+        },
+        {
+          key: '/trading-config',
+          icon: <ControlOutlined />,
+          label: t('text.system.tradingConfig'),
         },
       ],
     },
