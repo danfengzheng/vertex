@@ -442,6 +442,9 @@ public class BacktestService {
         BigDecimal capital = config.getInitialCapital();
         BigDecimal position = BigDecimal.ZERO;
         BigDecimal entryPrice = BigDecimal.ZERO;
+        // 止损止盈基准价，同实盘 Position.triggerBasePrice()：触发价与现货高低价比较。
+        // 盈亏、手续费、资金费一律用合约开仓价 entryPrice
+        BigDecimal triggerBase = BigDecimal.ZERO;
         Long entryTime = null;
         boolean inPosition = false;
         // 止损止盈触发价（开仓时按策略配置计算，null 表示未配置）
@@ -748,7 +751,7 @@ public class BacktestService {
 
                         // 保本钩子：触发指定档后将止损上移到入场价（与实盘一致）
                         if (breakevenAfterStage != null && breakevenAfterStage == nextStage) {
-                            stopLossPrice = entryPrice.setScale(8, RoundingMode.HALF_UP);
+                            stopLossPrice = triggerBase.setScale(8, RoundingMode.HALF_UP);
                             stopLossStage = StopLossStage.BREAKEVEN;
                         }
 
@@ -773,7 +776,7 @@ public class BacktestService {
                             BigDecimal nextPct = stagedPcts.get(nextStage)
                                     .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
                             BigDecimal dirSign = isShortPos ? new BigDecimal("-1") : BigDecimal.ONE;
-                            takeProfitPrice = entryPrice.multiply(BigDecimal.ONE.add(dirSign.multiply(nextPct)))
+                            takeProfitPrice = triggerBase.multiply(BigDecimal.ONE.add(dirSign.multiply(nextPct)))
                                     .setScale(8, RoundingMode.HALF_UP);
                             // 持仓继续，不重置 inPosition
                         } else {
@@ -966,7 +969,7 @@ public class BacktestService {
                 // 开仓在本轮循环靠后执行，开仓那根 K 线开仓前的高低价不会用到
                 if (!closedByStopOrTp && maker != null && takeProfitPrice != null) {
                     boolean isShortTp = positionSide == PositionSide.SHORT;
-                    BigDecimal orderPrice = maker.price(takeProfitPrice, isShortTp);
+                    BigDecimal orderPrice = maker.price(takeProfitPrice, entryPrice, triggerBase, isShortTp);
                     if (maker.crossed(currentKline.getOpenTime(), orderPrice, isShortTp)) {
                         BigDecimal exitPrice = orderPrice.setScale(8, RoundingMode.HALF_UP);
                         BigDecimal fee = position.multiply(exitPrice).multiply(maker.feeRate()).add(openFee);
@@ -1348,6 +1351,8 @@ public class BacktestService {
                 capital    = capital.subtract(tradeAmount);
                 marginPaid = tradeAmount;
                 entryPrice = fills.entry(currentPrice, openShort);
+                // 合约实盘记录下单时的现货价（退回现货价回测时也一样）；现货账户没有记录，基准是含滑点的成交均价
+                triggerBase = isFutures ? currentPrice : entryPrice;
                 openFee    = position.multiply(entryPrice).multiply(config.getFeeRate());
                 fundingPaid = BigDecimal.ZERO;
                 entryTime  = currentKline.getOpenTime();
@@ -1358,12 +1363,11 @@ public class BacktestService {
                 initialPosition = hasStagedTp ? position : BigDecimal.ZERO;
                 initialMargin   = hasStagedTp ? marginPaid : BigDecimal.ZERO;
                 takeProfitStage = 0;
-                // 峰值回撤止损：开仓时初始化峰值为入场价，与实盘 StopLossTakeProfitTask 行为一致
-                // 实盘 fallback：position.getHighestPrice() != null ? ... : position.getEntryPrice()
-                peakPrice = hasTrailingDrop ? entryPrice : null;
+                // 峰值回撤止损：开仓时峰值取基准价，与实盘 StopLossChecker 一致
+                peakPrice = hasTrailingDrop ? triggerBase : null;
 
                 // ── 止损止盈计算（LONG：SL 下方 TP 上方；SHORT：SL 上方 TP 下方）──────
-                // dir = 1（多）或 -1（空），统一公式：SL = entry - dir×mult×ATR，TP = entry + dir×mult×ATR
+                // dir = 1（多）或 -1（空），统一公式：SL = base - dir×mult×ATR，TP = base + dir×mult×ATR
                 BigDecimal dir = openShort ? new BigDecimal("-1") : BigDecimal.ONE;
                 stopLossPrice   = null;
                 takeProfitPrice = null;
@@ -1384,23 +1388,23 @@ public class BacktestService {
                 if (hasTrailingStop) {
                     BigDecimal atr = computeAtrFromList(atrWindow, 14);
                     if (atr != null && atr.compareTo(BigDecimal.ZERO) > 0) {
-                        // SL = entry - dir × initialMult × ATR
-                        stopLossPrice = entryPrice
+                        // SL = base - dir × initialMult × ATR
+                        stopLossPrice = triggerBase
                                 .subtract(dir.multiply(atr).multiply(strategy.getInitialStopMultiplier()))
                                 .setScale(8, RoundingMode.HALF_UP);
                         stopLossStage = StopLossStage.INITIAL;
-                        highestPrice  = entryPrice; // 追踪起点
+                        highestPrice  = triggerBase; // 追踪起点
                     }
                 } else if (hasAtrStop || hasAtrTp) {
                     BigDecimal atr = computeAtrFromList(atrWindow, 14);
                     if (atr != null && atr.compareTo(BigDecimal.ZERO) > 0) {
                         if (hasAtrStop) {
-                            stopLossPrice = entryPrice
+                            stopLossPrice = triggerBase
                                     .subtract(dir.multiply(atr).multiply(strategy.getAtrStopMultiplier()))
                                     .setScale(8, RoundingMode.HALF_UP);
                         }
                         if (hasAtrTp) {
-                            takeProfitPrice = entryPrice
+                            takeProfitPrice = triggerBase
                                     .add(dir.multiply(atr).multiply(strategy.getAtrTakeProfitMultiplier()))
                                     .setScale(8, RoundingMode.HALF_UP);
                         }
@@ -1409,8 +1413,8 @@ public class BacktestService {
                 if (!hasTrailingStop && !hasAtrStop && hasPctStop) {
                     BigDecimal pct = strategy.getStopLossPct()
                             .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
-                    // LONG: entry × (1 - pct); SHORT: entry × (1 + pct)
-                    stopLossPrice = entryPrice.multiply(BigDecimal.ONE.subtract(dir.multiply(pct)))
+                    // LONG: base × (1 - pct); SHORT: base × (1 + pct)
+                    stopLossPrice = triggerBase.multiply(BigDecimal.ONE.subtract(dir.multiply(pct)))
                             .setScale(8, RoundingMode.HALF_UP);
                 }
                 if (hasStagedTp) {
@@ -1418,13 +1422,13 @@ public class BacktestService {
                     // 首档 takeProfitPrice 由 pct1 计算；后续档由 partial 命中后切换。
                     BigDecimal pct1 = strategy.getTakeProfitPct1()
                             .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
-                    takeProfitPrice = entryPrice.multiply(BigDecimal.ONE.add(dir.multiply(pct1)))
+                    takeProfitPrice = triggerBase.multiply(BigDecimal.ONE.add(dir.multiply(pct1)))
                             .setScale(8, RoundingMode.HALF_UP);
                 } else if (!hasAtrTp && hasPctTp) {
                     BigDecimal pct = strategy.getTakeProfitPct()
                             .divide(BigDecimal.valueOf(100), 10, RoundingMode.HALF_UP);
-                    // LONG: entry × (1 + pct); SHORT: entry × (1 - pct)
-                    takeProfitPrice = entryPrice.multiply(BigDecimal.ONE.add(dir.multiply(pct)))
+                    // LONG: base × (1 + pct); SHORT: base × (1 - pct)
+                    takeProfitPrice = triggerBase.multiply(BigDecimal.ONE.add(dir.multiply(pct)))
                             .setScale(8, RoundingMode.HALF_UP);
                 }
             }
@@ -1441,24 +1445,24 @@ public class BacktestService {
                     BigDecimal closePrice = currentKline.getClose();
                     switch (stopLossStage) {
                         case INITIAL -> {
-                            // LONG：close >= entry + activation × ATR
-                            // SHORT：close <= entry - activation × ATR
+                            // LONG：close >= base + activation × ATR
+                            // SHORT：close <= base - activation × ATR
                             if (strategy.getBreakevenActivationMultiplier() != null) {
-                                BigDecimal threshold = entryPrice
+                                BigDecimal threshold = triggerBase
                                         .add(atr.multiply(strategy.getBreakevenActivationMultiplier())
                                                 .multiply(trailShort ? new BigDecimal("-1") : BigDecimal.ONE));
                                 boolean activated = trailShort
                                         ? closePrice.compareTo(threshold) <= 0
                                         : closePrice.compareTo(threshold) >= 0;
                                 if (activated) {
-                                    stopLossPrice = entryPrice.setScale(8, RoundingMode.HALF_UP);
+                                    stopLossPrice = triggerBase.setScale(8, RoundingMode.HALF_UP);
                                     stopLossStage = StopLossStage.BREAKEVEN;
                                 }
                             }
                         }
                         case BREAKEVEN -> {
                             if (strategy.getTrailingActivationMultiplier() != null) {
-                                BigDecimal threshold = entryPrice
+                                BigDecimal threshold = triggerBase
                                         .add(atr.multiply(strategy.getTrailingActivationMultiplier())
                                                 .multiply(trailShort ? new BigDecimal("-1") : BigDecimal.ONE));
                                 boolean activated = trailShort

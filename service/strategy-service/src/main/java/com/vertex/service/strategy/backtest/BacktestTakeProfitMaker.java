@@ -88,9 +88,9 @@ final class BacktestTakeProfitMaker {
     /** 判成交需要的合约数据 */
     record Market(Map<Long, KLine> bars, BigDecimal tick, BigDecimal feeRate) {
 
-        /** 对齐价格步长，方向与实盘一致：卖单向上、买单向下 */
-        BigDecimal price(BigDecimal takeProfit, boolean isShort) {
-            return takeProfit.divide(tick, 0, isShort ? RoundingMode.DOWN : RoundingMode.CEILING).multiply(tick);
+        /** 换算到合约口径（开仓价 × 同样的比例）再对齐价格步长，与实盘 TpMakerService.makerPrice 一致 */
+        BigDecimal price(BigDecimal takeProfit, BigDecimal entryPrice, BigDecimal triggerBase, boolean isShort) {
+            return takeProfit.multiply(entryPrice).divide(triggerBase, 10, RoundingMode.HALF_UP).divide(tick, 0, isShort ? RoundingMode.DOWN : RoundingMode.CEILING).multiply(tick);
         }
 
         /** 当根合约价是否穿过挂单价至少 1 个 tick；缺这根合约 K 线时无法确认，按未成交 */
